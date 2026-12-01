@@ -436,6 +436,23 @@ class MakerTwoLegStrategy(BaseStrategy):
             return None
 
         # ---- EJECUCIÓN REAL: 2 patas GTC maker (post-only, 0% fees) ----
+        # CONTROL ESTRICTO DE LEGGING RISK Y EXPOSICIÓN DIRECCIONAL:
+        # 1. Máximo 1 orden resting activa por worker (nunca dispersar capital en múltiples frentes).
+        # 2. Máximo 2 posiciones abiertas en DB para este worker (1 par en curso).
+        try:
+            from src.engine.maker_taker_coordinator import maker_taker_coordinator
+            active_maker_orders = maker_taker_coordinator.get_active_orders(self.worker_id)
+            if active_maker_orders:
+                return None
+
+            if self.db and hasattr(self.db, "get_open_positions"):
+                open_pos = self.db.get_open_positions(worker_id=self.worker_id) or []
+                if len(open_pos) >= 2:
+                    return None
+        except Exception as e_risk:
+            if self.db:
+                self.db.log("WARNING", f"[RiskLimit] Error verificando exposición: {e_risk}", self.worker_id)
+
         self.total_pairs_sent += 1
         self._last_signal_time[slug] = now
 

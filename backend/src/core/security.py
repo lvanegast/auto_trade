@@ -6,6 +6,7 @@ import os
 import time
 import datetime
 import logging
+import asyncio
 from typing import Optional
 
 logger = logging.getLogger("security")
@@ -41,10 +42,95 @@ class SecurityGuard:
         self._halted = False
         self._halt_reason = ""
         self._worker_peak_equity: dict[str, float] = {}
+        self._cancel_all_hooks: list = []
+
+        if self.db:
+            self._load_state_from_db()
+
+    def register_cancel_all_hook(self, callback):
+        """Registra un callback para cancelar órdenes vivas en el exchange ante un halt."""
+        self._cancel_all_hooks.append(callback)
+
+    def _persist_state(self, worker_id: Optional[str] = None):
+        """Persiste el estado de riesgo en DB (bot_state) para sobrevivir reinicios."""
+        if not self.db or not hasattr(self.db, "set_state"):
+            return
+        try:
+            today = datetime.date.today().isoformat()
+            self.db.set_state("SEC_DAILY_RESET_DATE", today)
+            if worker_id:
+                self.db.set_state(f"SEC_DAILY_PNL_{worker_id}", str(self._daily_pnl.get(worker_id, 0.0)))
+                self.db.set_state(f"SEC_PEAK_EQUITY_{worker_id}", str(self._worker_peak_equity.get(worker_id, 0.0)))
+            else:
+                for wid, pnl in self._daily_pnl.items():
+                    self.db.set_state(f"SEC_DAILY_PNL_{wid}", str(pnl))
+                for wid, peak in self._worker_peak_equity.items():
+                    self.db.set_state(f"SEC_PEAK_EQUITY_{wid}", str(peak))
+            if self._halted:
+                self.db.set_state("SEC_HALTED", "true")
+                self.db.set_state("SEC_HALT_REASON", self._halt_reason)
+            else:
+                self.db.set_state("SEC_HALTED", "false")
+        except Exception as e:
+            logger.error(f"[SecurityGuard] Error persistiendo estado de riesgo en DB: {e}")
+
+    def _load_state_from_db(self):
+        """Restaura el estado de riesgo acumulado desde DB (bot_state) tras un reinicio."""
+        if not self.db or not hasattr(self.db, "get_state"):
+            return
+        try:
+            today = datetime.date.today().isoformat()
+            saved_date = self.db.get_state("SEC_DAILY_RESET_DATE", "")
+            if saved_date == today:
+                self._daily_reset_date = today
+                # Cargar PnL y picos de workers dinámicamente
+                if hasattr(self.db, "get_states_by_prefix"):
+                    pnl_states = self.db.get_states_by_prefix("SEC_DAILY_PNL_")
+                    for k, v in pnl_states.items():
+                        wid = k.replace("SEC_DAILY_PNL_", "")
+                        try:
+                            self._daily_pnl[wid] = float(v)
+                        except (ValueError, TypeError):
+                            pass
+                    peak_states = self.db.get_states_by_prefix("SEC_PEAK_EQUITY_")
+                    for k, v in peak_states.items():
+                        wid = k.replace("SEC_PEAK_EQUITY_", "")
+                        try:
+                            self._worker_peak_equity[wid] = float(v)
+                        except (ValueError, TypeError):
+                            pass
+                else:
+                    for w_num in range(1, 10):
+                        wid = f"worker_{w_num}"
+                        saved_pnl = self.db.get_state(f"SEC_DAILY_PNL_{wid}")
+                        if saved_pnl:
+                            try:
+                                self._daily_pnl[wid] = float(saved_pnl)
+                            except ValueError:
+                                pass
+                        saved_peak = self.db.get_state(f"SEC_PEAK_EQUITY_{wid}")
+                        if saved_peak:
+                            try:
+                                self._worker_peak_equity[wid] = float(saved_peak)
+                            except ValueError:
+                                pass
+            else:
+                # Nuevo día: resetear
+                self._daily_reset_date = today
+                self._daily_pnl = {}
+                self._persist_state()
+
+            is_halted = self.db.get_state("SEC_HALTED", "false")
+            if is_halted.lower() in ("true", "1", "yes"):
+                self._halted = True
+                self._halt_reason = self.db.get_state("SEC_HALT_REASON", "Trading previamente detenido por límite de riesgo")
+        except Exception as e:
+            logger.error(f"[SecurityGuard] Error cargando estado de riesgo desde DB: {e}")
 
     def set_db(self, db):
         """Set database manager instance."""
         self.db = db
+        self._load_state_from_db()
 
     def can_trade(
         self,
@@ -82,7 +168,22 @@ class SecurityGuard:
             return False, f"Trading detenido: {self._halt_reason}"
 
         if worker_id in self._paused_workers:
-            return False, f"Worker {worker_id} pausado por pérdidas consecutivas"
+            return False, f"Worker {worker_id} pausado por pérdidas consecutivas o límite de riesgo excedido"
+
+        # Verificación directa de límite diario por worker
+        worker_daily = self._daily_pnl.get(worker_id, 0.0)
+        if worker_daily < -self.max_daily_loss_usd:
+            return False, f"Worker {worker_id} excedió límite diario de pérdidas (${worker_daily:.2f} < -${self.max_daily_loss_usd:.2f})"
+
+        # Verificación de drawdown del worker
+        worker_peak = self._worker_peak_equity.get(worker_id, 0.0)
+        if worker_peak > 0 and self.db and hasattr(self.db, "get_total_equity_usd"):
+            curr_eq = self.db.get_total_equity_usd(worker_id=worker_id)
+            if curr_eq > 0:
+                dd = (worker_peak - curr_eq) / worker_peak
+                if dd >= self.max_drawdown_pct:
+                    self._paused_workers.add(worker_id)
+                    return False, f"Worker {worker_id} drawdown {dd:.2%} excede límite ({self.max_drawdown_pct:.2%})"
 
         last_loss = self._last_loss_time.get(worker_id, 0)
         if time.monotonic() - last_loss < self.cooldown_after_loss_seconds:
@@ -150,10 +251,20 @@ class SecurityGuard:
         else:
             self._consecutive_losses[worker_id] = 0
 
-        total_daily = sum(self._daily_pnl.values())
-        if not self._backtesting and total_daily < -self.max_daily_loss_usd:
+        # Chequeo por worker individual
+        worker_daily = self._daily_pnl.get(worker_id, 0.0)
+        self._persist_state(worker_id)
+        if worker_daily < -self.max_daily_loss_usd:
+            self._paused_workers.add(worker_id)
             self._halt_all(
-                f"Límite diario de pérdidas alcanzado: ${total_daily:.2f} (límite: -${self.max_daily_loss_usd:.2f})"
+                f"Worker {worker_id} alcanzó límite diario de pérdidas: ${worker_daily:.2f} (límite: -${self.max_daily_loss_usd:.2f})"
+            )
+
+        # Chequeo global
+        total_daily = sum(self._daily_pnl.values())
+        if total_daily < -self.max_daily_loss_usd:
+            self._halt_all(
+                f"Límite diario global de pérdidas alcanzado: ${total_daily:.2f} (límite: -${self.max_daily_loss_usd:.2f})"
             )
 
     def update_equity(self, total_equity: float):
@@ -166,29 +277,29 @@ class SecurityGuard:
             drawdown = (self._peak_equity - total_equity) / self._peak_equity
             if drawdown >= self.max_drawdown_pct:
                 self._halt_all(
-                    f"Drawdown máximo alcanzado: {drawdown:.2%} desde pico (${self._peak_equity:.2f} → ${total_equity:.2f})"
+                    f"Drawdown máximo global alcanzado: {drawdown:.2%} desde pico (${self._peak_equity:.2f} → ${total_equity:.2f})"
                 )
 
     def check_worker_drawdown(self, worker_id: str, current_equity: float, peak_equity: float) -> bool:
         if self._backtesting:
             return True
 
-        if peak_equity > 0:
-            self._worker_peak_equity[worker_id] = max(
-                self._worker_peak_equity.get(worker_id, 0.0), peak_equity
-            )
+        if current_equity > self._worker_peak_equity.get(worker_id, 0.0):
+            self._worker_peak_equity[worker_id] = current_equity
+            self._persist_state(worker_id)
 
         worker_peak = self._worker_peak_equity.get(worker_id, 0.0)
-        if worker_peak > 0:
+        if worker_peak > 0 and current_equity > 0:
             drawdown = (worker_peak - current_equity) / worker_peak
             if drawdown >= self.max_drawdown_pct:
-                logger.warning(
-                    f"[SecurityGuard] Worker {worker_id} drawdown {drawdown:.2%} excede límite ({self.max_drawdown_pct:.2%})"
-                )
+                msg = f"Worker {worker_id} drawdown {drawdown:.2%} excede límite ({self.max_drawdown_pct:.2%}) desde pico (${worker_peak:.2f} → ${current_equity:.2f})"
+                logger.error(f"[SecurityGuard] {msg}")
+                self._paused_workers.add(worker_id)
+                self._halt_all(msg)
                 if self.db:
                     self.db.log(
-                        "WARNING",
-                        f"[SecurityGuard] Worker {worker_id} drawdown {drawdown:.2%} excede límite",
+                        "CRITICAL",
+                        f"[SecurityGuard] {msg}",
                         worker_id,
                     )
                 return False
@@ -241,6 +352,20 @@ class SecurityGuard:
         logger.error(f"[SecurityGuard] TRADING DETENIDO: {full_reason}")
         if self.db:
             self.db.log("ERROR", f"[SecurityGuard] Trading detenido: {full_reason}", "ALL")
+        self._persist_state()
+
+        # Ejecutar hooks de cancelación masiva en exchanges para fail-closed
+        for hook in list(self._cancel_all_hooks):
+            try:
+                res = hook(full_reason)
+                if asyncio.iscoroutine(res):
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(res)
+                    except RuntimeError:
+                        asyncio.run(res)
+            except Exception as e_hook:
+                logger.error(f"[SecurityGuard] Error ejecutando cancel_all hook: {e_hook}")
 
     def get_metrics(self) -> dict:
         self._ensure_daily_reset()

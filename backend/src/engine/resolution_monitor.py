@@ -270,13 +270,13 @@ class ResolutionMonitor:
                     for pos in positions:
                         if not isinstance(pos, dict):
                             continue
-                        pos_condition_id = pos.get("condition_id")
-                        if not pos_condition_id or pos.get("redeemed"):
-                            continue
-                        if pos.get("worker_id") not in allowed_real_workers:
+                        pos_id = pos.get("id")
+                        if not pos_id or pos.get("status") == "CLOSED":
                             continue
 
                         pos_symbol = pos.get("symbol", "")
+                        pos_worker = pos.get("worker_id", self.worker_id)
+                        pos_condition_id = pos.get("condition_id")
                         leg_token = "NO" if pos_symbol.upper().endswith("_NO") else "YES"
                         if is_negrisk:
                             leg_slug = self._extract_market_slug(pos_symbol)
@@ -285,60 +285,95 @@ class ResolutionMonitor:
                             won_this_leg = leg_token == winning_outcome
 
                         if not won_this_leg:
-                            continue
-
-                        try:
-                            from src.engine.redeem_executor import get_redeem_executor
-                            redeem_executor = get_redeem_executor(self.db, self.worker_id)
-                            redeem_result = await redeem_executor.redeem(
-                                condition_id=pos_condition_id,
-                                winning_outcome=leg_token,
-                                shares=float(pos.get("amount", 0) or 0),
-                                is_negrisk=is_negrisk,
-                            )
-                            if redeem_result.success:
-                                self.db.mark_position_redeemed(pos["id"])
+                            # Pata perdedora: expira a $0.00
+                            try:
+                                self.db.close_position(
+                                    pos_id,
+                                    0.0,
+                                    exit_reason=f"Settled LOST ({winning_outcome})",
+                                    worker_id=pos_worker,
+                                )
                                 self.db.log(
                                     "INFO",
-                                    f"[Redeem] Pata ganadora {pos_symbol} redimida on-chain: tx={redeem_result.tx_hash}",
+                                    f"[ResolutionMonitor] Pata perdedora {pos_symbol} cerrada a $0.00 en BD. Pérdida registrada en SecurityGuard.",
                                     self.worker_id,
                                 )
-                                try:
-                                    from src.telegram_bot import telegram_bot
-                                    if telegram_bot.enabled:
-                                        _shares = float(pos.get("amount", 0) or 0)
-                                        _entry = float(pos.get("entry_price", 0) or 0)
-                                        _cost = _shares * _entry
-                                        _payout = _shares * 1.0
-                                        _profit = _payout - _cost
-                                        _cat = "crypto" if ("up-or-down" in market_slug or "crypto" in market_slug.lower()) else "sports"
-                                        telegram_bot.send_payout_received(
-                                            worker_id=self.worker_id,
-                                            market_slug=market_slug,
-                                            token=leg_token,
-                                            amount_won=_shares,
-                                            payout_usd=_payout,
-                                            cost_usd=_cost,
-                                            net_profit_usd=_profit,
-                                            tx_hash=redeem_result.tx_hash,
-                                            category=_cat,
-                                        )
-                                except Exception as _e_payout:
-                                    print(f"[ResolutionMonitor TG Payout Error] {_e_payout}")
-                            else:
+                            except Exception as e_lost:
+                                self.db.log("WARNING", f"Error cerrando pata perdedora {pos_symbol}: {e_lost}", self.worker_id)
+                            continue
+
+                        # Pata ganadora:
+                        is_real_pos = (pos_worker in allowed_real_workers) and bool(pos_condition_id) and not pos.get("redeemed")
+                        if is_real_pos:
+                            try:
+                                from src.engine.redeem_executor import get_redeem_executor
+                                redeem_executor = get_redeem_executor(self.db, self.worker_id)
+                                redeem_result = await redeem_executor.redeem(
+                                    condition_id=pos_condition_id,
+                                    winning_outcome=leg_token,
+                                    shares=float(pos.get("amount", 0) or 0),
+                                    is_negrisk=is_negrisk,
+                                )
+                                if redeem_result.success:
+                                    self.db.mark_position_redeemed(pos_id)
+                                    self.db.close_position(
+                                        pos_id,
+                                        1.0,
+                                        exit_reason=f"Settled WON ({winning_outcome})",
+                                        worker_id=pos_worker,
+                                    )
+                                    self.db.log(
+                                        "INFO",
+                                        f"[Redeem] Pata ganadora {pos_symbol} redimida on-chain: tx={redeem_result.tx_hash}",
+                                        self.worker_id,
+                                    )
+                                    try:
+                                        from src.telegram_bot import telegram_bot
+                                        if telegram_bot.enabled:
+                                            _shares = float(pos.get("amount", 0) or 0)
+                                            _entry = float(pos.get("entry_price", 0) or 0)
+                                            _cost = _shares * _entry
+                                            _payout = _shares * 1.0
+                                            _profit = _payout - _cost
+                                            _cat = "crypto" if ("up-or-down" in market_slug or "crypto" in market_slug.lower()) else "sports"
+                                            telegram_bot.send_payout_received(
+                                                worker_id=self.worker_id,
+                                                market_slug=market_slug,
+                                                token=leg_token,
+                                                amount_won=_shares,
+                                                payout_usd=_payout,
+                                                cost_usd=_cost,
+                                                net_profit_usd=_profit,
+                                                tx_hash=redeem_result.tx_hash,
+                                                category=_cat,
+                                            )
+                                    except Exception as _e_payout:
+                                        print(f"[ResolutionMonitor TG Payout Error] {_e_payout}")
+                                else:
+                                    self.db.log(
+                                        "CRITICAL",
+                                        f"[Redeem] Falló el redeem de {pos_symbol}: {redeem_result.error}. "
+                                        "Requiere reclamo manual.",
+                                        self.worker_id,
+                                    )
+                            except Exception as e_redeem:
                                 self.db.log(
                                     "CRITICAL",
-                                    f"[Redeem] Falló el redeem de {pos_symbol}: {redeem_result.error}. "
+                                    f"[Redeem] Error inesperado redimiendo {pos_symbol}: {e_redeem}. "
                                     "Requiere reclamo manual.",
                                     self.worker_id,
                                 )
-                        except Exception as e_redeem:
-                            self.db.log(
-                                "CRITICAL",
-                                f"[Redeem] Error inesperado redimiendo {pos_symbol}: {e_redeem}. "
-                                "Requiere reclamo manual.",
-                                self.worker_id,
-                            )
+                        else:
+                            # Posición de observación o ya redimida
+                            try:
+                                self.db.close_position(
+                                    pos_id,
+                                    1.0,
+                                    exit_reason=f"Settled WON ({winning_outcome})",
+                                    worker_id=pos_worker,
+                                )
+                            except Exception:
+                                pass
 
                 try:
                     from src.telegram_bot import telegram_bot

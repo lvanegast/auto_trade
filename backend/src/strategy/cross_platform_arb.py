@@ -760,9 +760,6 @@ class CrossPlatformArbitrageStrategy(BaseStrategy):
                     pos_id, 0.0, f"1xN {arb_type} closed: {reason}", worker_id=self.worker_id,
                 )
 
-        from src.core.security import security_guard
-        security_guard.record_pnl(self.worker_id, expected_profit)
-
         if self.db:
             self.db.log(
                 "INFO",
@@ -814,12 +811,6 @@ class CrossPlatformArbitrageStrategy(BaseStrategy):
             self.db.close_position(
                 self._position_id, price, reason, worker_id=self.worker_id
             )
-
-        try:
-            from src.core.security import security_guard
-            security_guard.record_pnl(self.worker_id, pnl)
-        except (ImportError, ModuleNotFoundError):
-            pass
 
         self.last_position = None
         self.entry_price = 0.0

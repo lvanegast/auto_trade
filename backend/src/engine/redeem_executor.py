@@ -408,6 +408,34 @@ class RedeemExecutor:
                         continue
 
                     winning_shares = yes_shares if winning_outcome == "YES" else no_shares
+
+                    # 1. Resolver y cerrar posiciones en base de datos para este mercado
+                    try:
+                        if hasattr(self.db, "get_open_positions"):
+                            positions = self.db.get_open_positions(worker_id=self.worker_id) or []
+                            for p in positions:
+                                p_sym = p.get("symbol", "")
+                                if market_slug in p_sym:
+                                    is_win = (winning_outcome == "YES" and p_sym.upper().endswith("_YES")) or (
+                                        winning_outcome == "NO" and p_sym.upper().endswith("_NO")
+                                    )
+                                    if not is_win:
+                                        # Pata perdedora: expira a $0.00 -> registra pérdida en SecurityGuard
+                                        self.db.close_position(
+                                            p["id"],
+                                            0.0,
+                                            exit_reason=f"AutoRedeem Settled LOST ({winning_outcome})",
+                                            worker_id=self.worker_id,
+                                        )
+                                        self.db.log(
+                                            "INFO",
+                                            f"[AutoRedeem] Pata perdedora {p_sym} cerrada a $0.00 en BD. Pérdida registrada en SecurityGuard.",
+                                            self.worker_id,
+                                        )
+                    except Exception as e_db_close:
+                        self.db.log("WARNING", f"[AutoRedeem] Error cerrando posiciones perdedoras: {e_db_close}", self.worker_id)
+
+                    # 2. Si no hay shares ganadoras en cartera on-chain, terminamos
                     if winning_shares <= 0.001:
                         continue
 
@@ -451,15 +479,19 @@ class RedeemExecutor:
                         except Exception as e_tg:
                             print(f"[AutoRedeem TG Error] {e_tg}")
 
-                        # Actualizar en BD local si existía alguna posición
+                        # Cerrar posición ganadora en BD local
                         try:
                             if hasattr(self.db, "get_open_positions") and hasattr(self.db, "mark_position_redeemed"):
                                 positions = self.db.get_open_positions(worker_id=self.worker_id) or []
                                 for p in positions:
-                                    if market_slug in p.get("symbol", ""):
+                                    p_sym = p.get("symbol", "")
+                                    if market_slug in p_sym and (
+                                        (winning_outcome == "YES" and p_sym.upper().endswith("_YES"))
+                                        or (winning_outcome == "NO" and p_sym.upper().endswith("_NO"))
+                                    ):
                                         self.db.mark_position_redeemed(p["id"])
                                         self.db.close_position(
-                                            p["id"], 1.0, exit_reason="AutoRedeem OnChain", worker_id=self.worker_id
+                                            p["id"], 1.0, exit_reason=f"AutoRedeem WON ({winning_outcome})", worker_id=self.worker_id
                                         )
                         except Exception:
                             pass

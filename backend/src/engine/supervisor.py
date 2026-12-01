@@ -118,6 +118,10 @@ class TradingWorker:
         # Saldo virtual inicial
         self._init_portfolio()
 
+        # Watchdog y seguridad fail-closed
+        self.last_equity_sync_ts = time.time()
+        security_guard.register_cancel_all_hook(self.cancel_all_resting_orders)
+
     def _build_strategy(self):
         """Instancia la estrategia según feeder_type. Extraído del __init__ para
         no mezclar selección de estrategia, selección de feeder y setup de
@@ -235,64 +239,6 @@ class TradingWorker:
             return ForecastExFeeder(self.symbol, self.queue)
         else:
             return MockFeeder(self.symbol, self.queue, interval=1.0)
-
-        self.is_running = False
-        self.engine_task = None
-        self.feeder_task = None
-        self.sync_task = None
-        self.last_bid = 0.0
-        self.last_ask = 0.0
-        self.trading_mode = os.getenv("ALPACA_TRADING_MODE", "paper").lower()
-
-        # Cliente de ejecución para Alpaca
-        self.alpaca_client = None
-        self.execution_type = os.getenv("EXECUTION_TYPE", "alpaca").lower()
-        if self.feeder_type == "alpaca" and self.execution_type == "alpaca":
-            from alpaca.trading.client import TradingClient
-
-            api_key = os.getenv("ALPACA_API_KEY")
-            secret_key = os.getenv("ALPACA_SECRET_KEY")
-            trading_mode = os.getenv("ALPACA_TRADING_MODE", "paper").lower()
-            is_paper = trading_mode == "paper"
-
-            if api_key and secret_key and "your_alpaca" not in api_key:
-                self.alpaca_client = TradingClient(api_key, secret_key, paper=is_paper)
-                self.db.log(
-                    "INFO",
-                    f"Cliente de ejecución de Alpaca inicializado (Modo: {trading_mode.upper()}).",
-                    self.worker_id,
-                )
-            else:
-                self.db.log(
-                    "WARNING",
-                    "Cliente de ejecución de Alpaca no configurado debido a credenciales faltantes o por defecto.",
-                    self.worker_id,
-                )
-
-        # Credenciales de OANDA
-        self.oanda_account_id = os.getenv("OANDA_ACCOUNT_ID")
-        self.oanda_token = os.getenv("OANDA_API_TOKEN")
-        self.oanda_env = os.getenv("OANDA_ENV", "practice").lower()
-        if self.oanda_env == "trade":
-            self.oanda_rest_url = (
-                f"https://api-fxtrade.oanda.com/v3/accounts/{self.oanda_account_id}"
-            )
-        else:
-            self.oanda_rest_url = (
-                f"https://api-fxpractice.oanda.com/v3/accounts/{self.oanda_account_id}"
-            )
-
-        # Credenciales de Kalshi
-        self.kalshi_api_key_id = os.getenv("KALSHI_API_KEY_ID")
-        self.kalshi_private_key_path = os.getenv("KALSHI_PRIVATE_KEY_PATH")
-        self.kalshi_env = os.getenv("KALSHI_ENV", "demo").lower()
-        if self.kalshi_env == "prod":
-            self.kalshi_rest_url = "https://external-api.kalshi.com/trade-api/v2"
-        else:
-            self.kalshi_rest_url = "https://external-api.demo.kalshi.co/trade-api/v2"
-
-        # Saldo virtual inicial
-        self._init_portfolio()
 
     def _get_balances(self) -> dict:
         """Balances actuales por asset para este worker (una sola consulta a DB)."""
@@ -668,8 +614,20 @@ class TradingWorker:
 
                 # Update security guard with total equity across ALL workers for drawdown tracking
                 try:
-                    total = self.db.get_total_equity_usd()
+                    total = self.db.get_total_equity_usd(worker_id=self.worker_id)
+                    self.last_equity_sync_ts = time.time()
                     security_guard.update_equity(total)
+
+                    # Drawdown por worker individual
+                    peak = security_guard._worker_peak_equity.get(self.worker_id, total)
+                    if not security_guard.check_worker_drawdown(self.worker_id, total, peak):
+                        self.db.log(
+                            "CRITICAL",
+                            f"[SecurityGuard] Worker {self.worker_id} DRAWDOWN EXCEDIDO: capital=${total:.2f}. Deteniendo worker.",
+                            self.worker_id,
+                        )
+                        self.is_running = False
+                        await self.cancel_all_resting_orders("drawdown_exceeded")
 
                     from src.engine.circuit_breaker import circuit_breaker
                     baseline = circuit_breaker.update_daily_baseline(total)
@@ -677,9 +635,22 @@ class TradingWorker:
                         baseline, total
                     )
                     if not safe:
-                        self.db.log("WARNING", f"[CIRCUIT BREAKER] {reason}", self.worker_id)
-                except Exception:
-                    pass
+                        self.db.log("CRITICAL", f"[CIRCUIT BREAKER] {reason}. Deteniendo trading.", self.worker_id)
+                        self.is_running = False
+                        await self.cancel_all_resting_orders("circuit_breaker_triggered")
+                except Exception as e_sec:
+                    logger.error(f"[SecurityGuard Sync Error] Worker {self.worker_id}: {e_sec}")
+                    self.db.log("ERROR", f"[SecurityGuard Sync Error] {e_sec}", self.worker_id)
+                    # Watchdog: si la sincronización de equity falla por más de 60s, detener worker por fail-closed
+                    time_since_sync = time.time() - getattr(self, "last_equity_sync_ts", time.time())
+                    if time_since_sync > 60:
+                        self.db.log(
+                            "CRITICAL",
+                            f"[Watchdog] Equity check fallando por {time_since_sync:.1f}s (>60s). Deteniendo worker {self.worker_id} por fail-closed.",
+                            self.worker_id,
+                        )
+                        self.is_running = False
+                        await self.cancel_all_resting_orders("watchdog_equity_sync_timeout")
 
                 # Periodic memory cleanup (every 60s)
                 try:
@@ -842,6 +813,42 @@ class TradingWorker:
         except Exception as e:
             self.db.log("WARNING", f"Error cerrando posición de orden maker cancelada: {e}", self.worker_id)
 
+    async def cancel_all_resting_orders(self, reason: str = "safety_halt"):
+        """Cancela todas las órdenes maker resting de este worker ante un halt, drawdown o emergencia."""
+        try:
+            from src.engine.maker_taker_coordinator import maker_taker_coordinator
+            active_orders = maker_taker_coordinator.get_active_orders(self.worker_id)
+            if not active_orders:
+                return
+
+            if self.db:
+                self.db.log("WARNING", f"[Safety] Cancelando {len(active_orders)} órdenes resting por: {reason}", self.worker_id)
+
+            api_key = os.getenv("LIMITLESS_API_KEY")
+            api_secret = os.getenv("LIMITLESS_API_SECRET")
+            private_key = os.getenv("LIMITLESS_PRIVATE_KEY")
+            if not api_key or not api_secret or not private_key:
+                return
+
+            from limitless_sdk import Client as LimitlessClient, HMACCredentials
+            async with LimitlessClient("https://api.limitless.exchange", hmac_credentials=HMACCredentials(token_id=api_key, secret=api_secret)) as client:
+                order_client = client.new_order_client(private_key)
+                for order_id, order_info in list(active_orders.items()):
+                    try:
+                        await order_client.cancel(order_id)
+                        if self.db:
+                            self.db.log("INFO", f"[Safety] Orden {order_id[:8]} cancelada exitosamente ({reason})", self.worker_id)
+                        maker_taker_coordinator.unregister_order(order_id)
+                        market_slug = getattr(order_info, "market_slug", "") if hasattr(order_info, "market_slug") else (order_info.get("market_slug", "") if isinstance(order_info, dict) else "")
+                        if market_slug:
+                            self._close_cancelled_resting_position(market_slug, f"safety_cancel_{reason}")
+                    except Exception as e_c:
+                        if self.db:
+                            self.db.log("ERROR", f"[Safety] Error cancelando orden resting {order_id[:8]}: {e_c}", self.worker_id)
+        except Exception as e:
+            if self.db:
+                self.db.log("ERROR", f"[Safety] Error en cancel_all_resting_orders: {e}", self.worker_id)
+
     async def _sync_maker_resting_orders(self):
         """Monitorea órdenes Maker resting de Worker 6: adverse selection, expiración y fills."""
         try:
@@ -922,9 +929,33 @@ class TradingWorker:
 
                         for ord_info in resting_now:
                             if ord_info.order_id not in live_order_ids:
+                                # Doble verificación on-chain: verificar si realmente hay tokens en la billetera
+                                tokens = market_tokens_map.get(ord_info.market_slug, {})
+                                leg_token_balance = float(tokens.get(ord_info.leg_name.lower()) or 0.0)
+
+                                if leg_token_balance > 0.0:
+                                    # ¡SE LLENÓ! Confirmar fill on-chain independientemente de si el mercado expiró
+                                    actual_shares = round(leg_token_balance / 1e6, 6)
+                                    maker_taker_coordinator.mark_filled(ord_info.order_id, filled_qty=actual_shares)
+                                    try:
+                                        if hasattr(self.db, "execute"):
+                                            self.db.execute(
+                                                "UPDATE trades SET status = 'COMPLETED' WHERE external_order_id = %s;",
+                                                (ord_info.order_id,),
+                                            )
+                                    except Exception:
+                                        pass
+
+                                    self.db.log(
+                                        "INFO",
+                                        f"🎯 [Fill Confirmado] Pata Maker {ord_info.leg_name} llenada on-chain en {ord_info.market_slug} ({actual_shares} shares)",
+                                        self.worker_id,
+                                    )
+                                    continue
+
                                 exp_ts = ResolutionSniperFeeder._parse_expiration(ord_info.market_slug)
                                 if exp_ts and now_ts >= exp_ts:
-                                    # El mercado ya cerró: la orden fue purgada por expiración, no llenada
+                                    # El mercado cerró y NO hay tokens: purgada por expiración
                                     maker_taker_coordinator.mark_cancelled(ord_info.order_id, "market_expired_purged")
                                     self._close_cancelled_resting_position(ord_info.market_slug, "cancelled_market_expired_purged")
                                     continue
@@ -933,18 +964,10 @@ class TradingWorker:
                                 if (now_ts - ord_info.created_at) < 12.0:
                                     continue
 
-                                # Doble verificación on-chain: solo confirmar fill si realmente hay tokens en la billetera
-                                tokens = market_tokens_map.get(ord_info.market_slug, {})
-                                leg_token_balance = float(tokens.get(ord_info.leg_name.lower()) or 0.0)
-                                if leg_token_balance <= 0.0:
-                                    # La orden no está viva y no hay tokens: fue rechazada/cancelada por el exchange, NO llenada
-                                    maker_taker_coordinator.mark_cancelled(ord_info.order_id, "exchange_cancelled_zero_balance")
-                                    self._close_cancelled_resting_position(ord_info.market_slug, "cancelled_zero_balance")
-                                    continue
-
-                                # La orden ya no está viva, el mercado sigue abierto y tenemos tokens: ¡SE LLENÓ!
-                                actual_shares = round(leg_token_balance / 1e6, 6)
-                                maker_taker_coordinator.mark_filled(ord_info.order_id, filled_qty=actual_shares)
+                                # La orden no está viva y no hay tokens: fue rechazada/cancelada por el exchange, NO llenada
+                                maker_taker_coordinator.mark_cancelled(ord_info.order_id, "exchange_cancelled_zero_balance")
+                                self._close_cancelled_resting_position(ord_info.market_slug, "cancelled_zero_balance")
+                                continue
                                 try:
                                     if hasattr(self.db, "execute"):
                                         self.db.execute(
@@ -1427,11 +1450,215 @@ class TradingWorker:
                                                     pass
                                                 self._close_cancelled_resting_position(getattr(leg, "symbol", ""), f"fill_guard_{reason}")
                                             except Exception as e_cancel:
+                                                is_not_found_400 = any(term in str(e_cancel).lower() for term in ["not found", "already canceled", "already cancelled", "400"])
+                                                if not is_not_found_400:
+                                                    # Error de red o 5xx: la orden podría seguir viva en el libro. Reintentar cancelación hasta 2 veces más
+                                                    self.db.log(
+                                                        "WARNING",
+                                                        f"[FillGuard] Cancelación de {leg_order_id} falló por error de red/servidor ({e_cancel}). Reintentando...",
+                                                        self.worker_id,
+                                                    )
+                                                    cancel_retry_ok = False
+                                                    for c_att in range(1, 3):
+                                                        try:
+                                                            await asyncio.sleep(0.5 * c_att)
+                                                            await order_client.cancel(str(leg_order_id))
+                                                            cancel_retry_ok = True
+                                                            self.db.log("INFO", f"[FillGuard] Cancelación de {leg_order_id} exitosa en reintento {c_att}.", self.worker_id)
+                                                            break
+                                                        except Exception as e_c_retry:
+                                                            if any(t in str(e_c_retry).lower() for t in ["not found", "already cancel", "400"]):
+                                                                is_not_found_400 = True
+                                                                break
+
+                                                    if cancel_retry_ok:
+                                                        from src.engine.maker_taker_coordinator import maker_taker_coordinator
+                                                        maker_taker_coordinator.mark_cancelled(str(leg_order_id), f"fill_guard_{reason}")
+                                                        self._close_cancelled_resting_position(getattr(leg, "symbol", ""), f"fill_guard_{reason}")
+                                                        continue
+
                                                 self.db.log(
-                                                    "CRITICAL",
-                                                    f"[FillGuard] Falló al cancelar orden descansando {leg_order_id}: {e_cancel}.",
+                                                    "WARNING",
+                                                    f"[FillGuard] Orden {leg_order_id} no pudo ser cancelada ({e_cancel}). "
+                                                    f"Verificando balance real en exchange con detección de indexación...",
                                                     self.worker_id,
                                                 )
+                                                # 1. Consultar balance real on-chain / CLOB con 3 estados: HAS_TOKENS, NO_TOKENS, UNKNOWN
+                                                balance_state = "UNKNOWN"
+                                                leg_balance = 0.0
+                                                leg_token_side = "no" if getattr(leg, "symbol", "").upper().endswith("_NO") else "yes"
+
+                                                for poll_att in range(1, 4):
+                                                    try:
+                                                        api_key = os.getenv("LIMITLESS_API_KEY")
+                                                        api_secret = os.getenv("LIMITLESS_API_SECRET")
+                                                        if api_key and api_secret:
+                                                            from limitless_sdk import Client as LimitlessClient, HMACCredentials
+                                                            async with LimitlessClient("https://api.limitless.exchange", hmac_credentials=HMACCredentials(token_id=api_key, secret=api_secret)) as chk_client:
+                                                                clob_data = await chk_client.portfolio.get_clob_positions()
+                                                                if isinstance(clob_data, list):
+                                                                    market_found = False
+                                                                    for mpos in clob_data:
+                                                                        if isinstance(mpos, dict):
+                                                                            m_slug = (mpos.get("market") or {}).get("slug", "")
+                                                                            if m_slug and (m_slug in getattr(leg, "symbol", "") or getattr(leg, "symbol", "") in m_slug):
+                                                                                market_found = True
+                                                                                tokens_map = mpos.get("tokensBalance") or {}
+                                                                                raw_bal = float(tokens_map.get(leg_token_side) or 0.0)
+                                                                                # Escala documentada en Limitless SDK: 1 share = 1e6 unidades
+                                                                                shares = raw_bal / 1e6 if raw_bal >= 1000 else raw_bal
+                                                                                if shares > 0.0001:
+                                                                                    balance_state = "HAS_TOKENS"
+                                                                                    order_size = float(getattr(leg, "amount", 0.0) or getattr(leg, "shares", 0.0) or shares)
+                                                                                    leg_balance = min(shares, order_size) if order_size > 0 else shares
+                                                                                else:
+                                                                                    balance_state = "NO_TOKENS"
+                                                                                break
+                                                                    if market_found:
+                                                                        break
+                                                    except Exception as e_bal_chk:
+                                                        self.db.log("WARNING", f"[FillGuard] Intento {poll_att}/3 consultando balance falló: {e_bal_chk}", self.worker_id)
+
+                                                    if balance_state != "UNKNOWN":
+                                                        break
+                                                    await asyncio.sleep(1.0 * poll_att)
+
+                                                # Evaluar según el estado estricto de balance
+                                                if balance_state == "UNKNOWN":
+                                                    # FAIL-CLOSED: No asumir balance 0 ante error de red o timeout
+                                                    err_msg = (
+                                                        f"🚨 [FAIL-CLOSED] No se pudo determinar el balance de {leg.symbol} tras fallo de cancelación de {leg_order_id}. "
+                                                        f"Deteniendo worker para evitar exposición desatendida."
+                                                    )
+                                                    self.db.log("CRITICAL", err_msg, self.worker_id)
+                                                    try:
+                                                        from src.telegram_bot import telegram_bot
+                                                        if telegram_bot.enabled:
+                                                            telegram_bot.send_message(
+                                                                f"🚨 <b>FAIL-CLOSED CRÍTICO:</b> Worker <code>{self.worker_id}</code>\n"
+                                                                f"Mercado: <code>{leg.symbol}</code>\n"
+                                                                f"Estado de balance desconocido. Deteniendo trading por seguridad."
+                                                            )
+                                                    except Exception:
+                                                        pass
+                                                    await self.cancel_all_resting_orders("unknown_balance_fail_closed")
+                                                    self.is_running = False
+                                                    return
+
+                                                elif balance_state == "NO_TOKENS":
+                                                    self.db.log(
+                                                        "INFO",
+                                                        f"[FillGuard] Orden {leg_order_id} no pudo ser cancelada pero balance confirmado es 0 (no se ejecutó). Limpiando orden.",
+                                                        self.worker_id,
+                                                    )
+                                                    from src.engine.maker_taker_coordinator import maker_taker_coordinator
+                                                    maker_taker_coordinator.mark_cancelled(str(leg_order_id), f"cancel_failed_zero_balance_{reason}")
+                                                    self._close_cancelled_resting_position(getattr(leg, "symbol", ""), f"cancelled_zero_balance_{reason}")
+                                                    continue
+
+                                                else:
+                                                    # balance_state == "HAS_TOKENS"
+                                                    self.db.log(
+                                                        "WARNING",
+                                                        f"[FillGuard] Confirmado fill on-chain de {leg_balance:.4f} shares en {leg.symbol}. "
+                                                        f"Evaluando cobertura de arbitraje vs liquidación a bid de mercado...",
+                                                        self.worker_id,
+                                                    )
+                                                    # a) Evaluar si podemos completar el hedge como taker si es rentable
+                                                    hedge_success = False
+                                                    try:
+                                                        from src.limitless_price_cache import get_limitless_executable_price
+                                                        opp_token_side = "no" if getattr(leg, "symbol", "").upper().endswith("_YES") else "yes"
+                                                        clean_slug = getattr(leg, "symbol", "").replace("limitless_crypto_", "").replace("_YES", "").replace("_NO", "")
+                                                        book = get_limitless_executable_price(clean_slug)
+                                                        if book:
+                                                            opp_ask = float(book.get(f"{opp_token_side}_ask", 0.0) or 0.0)
+                                                            if 0.0 < opp_ask and (leg.price + opp_ask) <= 0.985:
+                                                                self.db.log(
+                                                                    "INFO",
+                                                                    f"[FillGuard] Hedge viable encontrado: ask opuesto={opp_ask:.4f}, "
+                                                                    f"costo total={leg.price + opp_ask:.4f} <= 0.985. Ejecutando BUY FOK de cobertura...",
+                                                                    self.worker_id,
+                                                                )
+                                                                opp_symbol = getattr(leg, "symbol", "").replace(f"_{'YES' if opp_token_side == 'no' else 'NO'}", f"_{opp_token_side.upper()}")
+                                                                hedge_signal = SignalEvent(
+                                                                    symbol=opp_symbol,
+                                                                    side="BUY",
+                                                                    price=opp_ask,
+                                                                    order_type="FOK",
+                                                                    reason=f"FillGuard Hedge (taker completion): {reason}",
+                                                                    amount=leg_balance,
+                                                                )
+                                                                hedge_order_id = await self._execute_order(hedge_signal)
+                                                                if hedge_order_id:
+                                                                    hedge_success = True
+                                                                    self.db.log("INFO", f"[FillGuard] Cobertura Hedge BUY completada con éxito (id={hedge_order_id}).", self.worker_id)
+                                                    except Exception as e_hdg:
+                                                        self.db.log("WARNING", f"[FillGuard] Intento de hedge taker no completó fill: {e_hdg}", self.worker_id)
+
+                                                    if not hedge_success:
+                                                        # b) Si hedge no fue viable o no llenó, ejecutar Emergency Sell al BID actual del mercado
+                                                        self.db.log(
+                                                            "WARNING",
+                                                            f"[FillGuard] Ejecutando Emergency Sell para liquidar {leg_balance:.4f} tokens en {leg.symbol} al BID de mercado...",
+                                                            self.worker_id,
+                                                        )
+                                                        sell_ok = False
+                                                        for attempt in range(1, 4):
+                                                            try:
+                                                                # Refrescar el mejor BID en cada reintento para no quedar fuera de mercado
+                                                                from src.limitless_price_cache import get_limitless_executable_price
+                                                                clean_slug = getattr(leg, "symbol", "").replace("limitless_crypto_", "").replace("_YES", "").replace("_NO", "")
+                                                                book = get_limitless_executable_price(clean_slug)
+                                                                current_bid = 0.0
+                                                                if book:
+                                                                    current_bid = float(book.get(f"{leg_token_side}_bid", 0.0) or 0.0)
+
+                                                                # Si hay bid, vender con buffer de slippage (2%) para garantizar FOK inmediato; sino 0.001
+                                                                sell_price = max(0.001, round(current_bid * 0.98, 4)) if current_bid > 0.0 else max(0.001, round(leg.price * 0.85, 4))
+                                                                sell_signal = SignalEvent(
+                                                                    symbol=leg.symbol,
+                                                                    side="SELL",
+                                                                    price=sell_price,
+                                                                    reason=f"Emergency sell at bid (attempt {attempt}/3, bid={current_bid:.4f}): {reason}",
+                                                                    amount=leg_balance,
+                                                                )
+                                                                sell_order_id = await self._execute_order(sell_signal)
+                                                                if sell_order_id:
+                                                                    sell_ok = True
+                                                                    self.db.log(
+                                                                        "INFO",
+                                                                        f"[FillGuard] Emergency sell ejecutado exitosamente en intento {attempt} para {leg.symbol} a {sell_price:.4f}.",
+                                                                        self.worker_id,
+                                                                    )
+                                                                    break
+                                                            except Exception as e_sell_att:
+                                                                self.db.log(
+                                                                    "WARNING",
+                                                                    f"[FillGuard] Intento {attempt}/3 de Emergency Sell falló: {e_sell_att}",
+                                                                    self.worker_id,
+                                                                )
+                                                                await asyncio.sleep(0.5 * attempt)
+
+                                                        if not sell_ok:
+                                                            msg_err = f"🚨 [CRITICAL ALERT] Emergency sell FALLÓ tras 3 reintentos para {leg.symbol}. {leg_balance:.4f} tokens expuestos sin cobertura."
+                                                            self.db.log("CRITICAL", msg_err, self.worker_id)
+                                                            try:
+                                                                from src.telegram_bot import telegram_bot
+                                                                if telegram_bot.enabled:
+                                                                    telegram_bot.send_message(
+                                                                        f"🚨 <b>FAIL-CLOSED ALERT</b>\n"
+                                                                        f"Worker: <code>{self.worker_id}</code>\n"
+                                                                        f"Mercado: <code>{leg.symbol}</code>\n"
+                                                                        f"Fallo de Emergency Sell tras 3 reintentos.\n"
+                                                                        f"Tokens expuestos: {leg_balance:.4f}\n"
+                                                                        f"<b>Deteniendo worker inmediatamente para proteger capital.</b>"
+                                                                    )
+                                                            except Exception:
+                                                                pass
+                                                            # Fail-closed: cancelar todas las órdenes y detener worker inmediatamente
+                                                            await self.cancel_all_resting_orders("emergency_sell_exhausted")
+                                                            self.is_running = False
                                         else:
                                             # Si la pata realmente fue un FILL confirmado o Taker FOK, vendemos para cortar exposición
                                             try:

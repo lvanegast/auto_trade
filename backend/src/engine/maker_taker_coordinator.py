@@ -356,6 +356,10 @@ class MakerTakerCoordinator:
                 pass
         return order
 
+    def unregister_order(self, order_id: str) -> None:
+        """Elimina una orden del tracking."""
+        self._resting_orders.pop(order_id, None)
+
     def mark_hedged(self, order_id: str, hedge_order_id: str, hedge_price: float) -> Optional[RestingMakerOrder]:
         """Registra la exitosa cobertura Taker de la Pata 2."""
         order = self.get_resting_order(order_id)

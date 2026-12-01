@@ -70,18 +70,22 @@ class SQLiteConnectionAdapter:
 class DatabaseManager:
     """Administrador central del pool de conexiones PostgreSQL (con Fallback a SQLite)."""
 
-    def __init__(self):
-        self.host = os.getenv("DB_HOST", "localhost")
-        self.port = os.getenv("DB_PORT", "5432")
-        self.dbname = os.getenv("DB_NAME", "trading_bot")
-        self.user = os.getenv("DB_USER", "trading_user")
-        self.password = os.getenv("DB_PASSWORD", "trading_password")
+    def __init__(self, host=None, port=None, dbname=None, user=None, password=None, use_sqlite: bool = False, db_path: str = None):
+        self.host = host or os.getenv("DB_HOST", "localhost")
+        self.port = port or os.getenv("DB_PORT", "5432")
+        self.dbname = dbname or os.getenv("DB_NAME", "trading_bot")
+        self.user = user or os.getenv("DB_USER", "trading_user")
+        self.password = password or os.getenv("DB_PASSWORD", "trading_password")
         self._log_hooks = []
-        self.use_sqlite = False
+        self.use_sqlite = use_sqlite
         self._sqlite_conn = None
 
         self._pool = None
-        self._init_pool()
+        if self.use_sqlite:
+            db_file = db_path or os.path.join(_load_dir, "trading_bot_local.db")
+            self._sqlite_conn = SQLiteConnectionAdapter(db_file)
+        else:
+            self._init_pool()
         self.init_db()
 
     def _init_pool(self):
@@ -289,7 +293,8 @@ class DatabaseManager:
         try:
             conn = self._get_connection()
             with conn.cursor() as cursor:
-                cursor.execute("SET lock_timeout = '2s';")
+                if not self.use_sqlite:
+                    cursor.execute("SET lock_timeout = '2s';")
                 for q in queries:
                     cursor.execute(q)
                 for m in migrations:
@@ -394,7 +399,29 @@ class DatabaseManager:
             with conn.cursor() as cursor:
                 cursor.execute(query, (key,))
                 row = cursor.fetchone()
-                return row[0] if row else default
+                if not row:
+                    return default
+                if isinstance(row, dict):
+                    return row.get("value", default)
+                return row[0] if len(row) > 0 else default
+        finally:
+            self._return_connection(conn)
+
+    def get_states_by_prefix(self, prefix: str) -> dict:
+        query = "SELECT key, value FROM bot_state WHERE key LIKE %s;"
+        conn = None
+        results = {}
+        try:
+            conn = self._get_connection()
+            with conn.cursor() as cursor:
+                cursor.execute(query, (f"{prefix}%",))
+                rows = cursor.fetchall()
+                for r in rows:
+                    if isinstance(r, dict):
+                        results[r.get("key")] = r.get("value")
+                    elif len(r) >= 2:
+                        results[r[0]] = r[1]
+            return results
         finally:
             self._return_connection(conn)
 
@@ -812,6 +839,144 @@ class DatabaseManager:
         finally:
             self._return_connection(conn)
 
+    def get_total_equity_usd(self, worker_id: Optional[str] = None) -> float:
+        """Retorna el capital total en USD (Efectivo libre + bloqueado + inventario Mark-to-Market de posiciones abiertas).
+        
+        Equity = USDC/USDT Cash + Valor Mark-to-Market de Posiciones Abiertas (amount * current_bid).
+        Si no hay bid en tiempo real disponible, amortiza a entry_price.
+        Lanza RuntimeError ante error en DB para no falsear lecturas de drawdown a cero.
+        """
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+                cash_total = 0.0
+                if self.use_sqlite:
+                    if worker_id:
+                        query = """
+                        SELECT asset, free_balance, locked_balance
+                        FROM portfolio_state
+                        WHERE worker_id = ? AND asset IN ('USD', 'USDC', 'USDT')
+                        ORDER BY timestamp DESC, id DESC;
+                        """
+                        cursor.execute(query, (worker_id,))
+                    else:
+                        query = """
+                        SELECT asset, free_balance, locked_balance, worker_id
+                        FROM portfolio_state
+                        WHERE asset IN ('USD', 'USDC', 'USDT')
+                        ORDER BY timestamp DESC, id DESC;
+                        """
+                        cursor.execute(query)
+                    rows = cursor.fetchall()
+                    seen = set()
+                    for r in rows:
+                        key = (r.get("worker_id", worker_id), r["asset"])
+                        if key not in seen:
+                            seen.add(key)
+                            cash_total += float(r["free_balance"] or 0.0) + float(r["locked_balance"] or 0.0)
+                else:
+                    if worker_id:
+                        query = """
+                        SELECT DISTINCT ON (asset) asset, free_balance, locked_balance
+                        FROM portfolio_state
+                        WHERE worker_id = %s AND asset IN ('USD', 'USDC', 'USDT')
+                        ORDER BY asset, timestamp DESC, id DESC;
+                        """
+                        cursor.execute(query, (worker_id,))
+                        rows = cursor.fetchall()
+                        cash_total = sum(float(r["free_balance"] or 0.0) + float(r["locked_balance"] or 0.0) for r in rows)
+                    else:
+                        allowed_env = os.getenv("ALLOWED_REAL_WORKERS", "").strip()
+                        allowed_workers = [w.strip() for w in allowed_env.split(",") if w.strip()]
+                        if allowed_workers:
+                            placeholders = ",".join(["%s"] * len(allowed_workers))
+                            query = f"""
+                            SELECT DISTINCT ON (worker_id, asset) worker_id, asset, free_balance, locked_balance
+                            FROM portfolio_state
+                            WHERE worker_id IN ({placeholders}) AND asset IN ('USD', 'USDC', 'USDT')
+                            ORDER BY worker_id, asset, timestamp DESC, id DESC;
+                            """
+                            cursor.execute(query, tuple(allowed_workers))
+                            rows = cursor.fetchall()
+                            cash_total = sum(float(r["free_balance"] or 0.0) + float(r["locked_balance"] or 0.0) for r in rows)
+                        else:
+                            # Sin workers reales autorizados: solo consultar worker_1 como ancla de wallet
+                            query = """
+                            SELECT DISTINCT ON (asset) asset, free_balance, locked_balance
+                            FROM portfolio_state
+                            WHERE worker_id = 'worker_1' AND asset IN ('USD', 'USDC', 'USDT')
+                            ORDER BY asset, timestamp DESC, id DESC;
+                            """
+                            cursor.execute(query)
+                            rows = cursor.fetchall()
+                            cash_total = sum(float(r["free_balance"] or 0.0) + float(r["locked_balance"] or 0.0) for r in rows)
+
+                # Calcular valor Mark-to-Market de posiciones abiertas (inventario en tokens a valor de liquidación)
+                open_positions_val = 0.0
+                try:
+                    if self.use_sqlite:
+                        if worker_id:
+                            pos_query = "SELECT symbol, amount, entry_price FROM positions WHERE status = 'OPEN' AND worker_id = ?;"
+                            cursor.execute(pos_query, (worker_id,))
+                        else:
+                            pos_query = "SELECT symbol, amount, entry_price FROM positions WHERE status = 'OPEN';"
+                            cursor.execute(pos_query)
+                    else:
+                        if worker_id:
+                            pos_query = "SELECT symbol, amount, entry_price FROM positions WHERE status = 'OPEN' AND worker_id = %s;"
+                            cursor.execute(pos_query, (worker_id,))
+                        else:
+                            allowed_env = os.getenv("ALLOWED_REAL_WORKERS", "").strip()
+                            allowed_workers = [w.strip() for w in allowed_env.split(",") if w.strip()]
+                            if allowed_workers:
+                                placeholders = ",".join(["%s"] * len(allowed_workers))
+                                pos_query = f"SELECT symbol, amount, entry_price FROM positions WHERE status = 'OPEN' AND worker_id IN ({placeholders});"
+                                cursor.execute(pos_query, tuple(allowed_workers))
+                            else:
+                                pos_query = "SELECT symbol, amount, entry_price FROM positions WHERE status = 'OPEN' AND worker_id = 'worker_1';"
+                                cursor.execute(pos_query)
+                    open_rows = cursor.fetchall() or []
+                    for pr in open_rows:
+                        amt = float(pr.get("amount") or 0.0)
+                        if amt <= 0.0:
+                            continue
+
+                        sym = pr.get("symbol", "")
+                        mark_price = None
+
+                        # Intentar obtener el bid de mercado en tiempo real para Mark-to-Market estricto
+                        try:
+                            from src.limitless_price_cache import get_limitless_executable_price
+                            leg_side = "no" if sym.upper().endswith("_NO") else "yes"
+                            clean_slug = sym.replace("limitless_crypto_", "").replace("limitless_sport_", "").replace("oracle_", "")
+                            for sfx in ("_YES", "_NO", "-YES", "-NO"):
+                                if clean_slug.endswith(sfx):
+                                    clean_slug = clean_slug[:-len(sfx)]
+                                    break
+                            book = get_limitless_executable_price(clean_slug)
+                            if book:
+                                current_bid = float(book.get(f"{leg_side}_bid", 0.0) or 0.0)
+                                if current_bid > 0.0:
+                                    mark_price = current_bid
+                        except Exception:
+                            pass
+
+                        if mark_price is None or mark_price <= 0.0:
+                            # Fallback a entry_price si no hay orderbook activo en cache
+                            mark_price = float(pr.get("entry_price") or 0.0)
+
+                        open_positions_val += (amt * mark_price)
+                except Exception as e_pos:
+                    print(f"[DB WARNING] Error calculando mark-to-market de posiciones abiertas: {e_pos}")
+
+                return round(cash_total + open_positions_val, 4)
+        except Exception as e:
+            print(f"[DB CRITICAL] Error leyendo get_total_equity_usd: {e}")
+            raise RuntimeError(f"Error crítico en DB consultando get_total_equity_usd: {e}")
+        finally:
+            self._return_connection(conn)
+
     def update_portfolio(
         self,
         asset: str,
@@ -1028,7 +1193,7 @@ class DatabaseManager:
         pnl_pct_override: float = None,
     ):
         query_get = (
-            "SELECT entry_price, side, amount FROM positions WHERE id = %s AND status = 'OPEN';"
+            "SELECT entry_price, side, amount, worker_id FROM positions WHERE id = %s AND status = 'OPEN';"
         )
         conn = None
         try:
@@ -1066,6 +1231,17 @@ class DatabaseManager:
                     (exit_price, exit_reason, pnl, pnl_pct, exit_lead_price, pos_id),
                 )
                 conn.commit()
+
+                target_worker = worker_id or pos.get("worker_id")
+                if pnl is not None and target_worker:
+                    try:
+                        from src.core.security import security_guard
+                        security_guard.record_pnl(target_worker, float(pnl))
+                    except Exception as e_sec:
+                        err_msg = f"[CRITICAL SECURITY FAILURE] Falló record_pnl en SecurityGuard para {target_worker}: {e_sec}"
+                        print(err_msg)
+                        raise RuntimeError(err_msg)
+
                 return {"pnl": pnl, "pnl_pct": pnl_pct}
         finally:
             self._return_connection(conn)

@@ -391,13 +391,6 @@ class LeadLagArbitrageStrategy(BaseStrategy):
                 self._position_id, price, reason, worker_id=self.worker_id
             )
 
-        # Record P&L in security guard if available
-        try:
-            from src.core.security import security_guard
-            security_guard.record_pnl(self.worker_id, pnl)
-        except (ImportError, ModuleNotFoundError):
-            pass
-
         self._trade_count += 1
         if self.last_position == "BUY" and price > self.entry_price:
             self._win_count += 1
