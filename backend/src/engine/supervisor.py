@@ -364,6 +364,10 @@ class TradingWorker:
         # Restaurar posición abierta desde DB si existe
         self._restore_position_from_db()
 
+        # Reconciliación al arranque (P0): cancelar órdenes huérfanas y validar cartera CLOB vs DB
+        if self.feeder_type in ("limitless", "limitless_sports", "limitless_ws", "maker_two_leg"):
+            await self._startup_reconcile()
+
         # Sincronizar balances reales según corresponda
         try:
             if self.alpaca_client and self.feeder_type == "alpaca":
@@ -457,9 +461,10 @@ class TradingWorker:
         self.engine_task = None
         self.sync_task = None
 
-        # Cancelar órdenes pendientes en Limitless
+        # Cancelar órdenes pendientes en Limitless (incluye maker_two_leg)
         orders_cancelled = 0
-        if self.feeder_type in ("limitless", "limitless_sports", "limitless_ws"):
+        if self.feeder_type in ("limitless", "limitless_sports", "limitless_ws", "maker_two_leg"):
+            await self.cancel_all_resting_orders("worker_stop")
             try:
                 from limitless_sdk.api import HttpClient
                 from limitless_sdk.markets import MarketFetcher
@@ -485,7 +490,7 @@ class TradingWorker:
                                     if private_key:
                                         wallet = Account.from_key(private_key)
                                         order_client = OrderClient(http_client=http, wallet=wallet, market_fetcher=fetcher)
-                                        result = await order_client.cancel_all(self.symbol)
+                                        await order_client.cancel_all(self.symbol)
                                         orders_cancelled = 1  # cancel_all returns void, assume success
                                         self.db.log("INFO", f"[KillSwitch] Órdenes canceladas en {self.symbol}", self.worker_id)
                             except Exception as e:
@@ -587,8 +592,9 @@ class TradingWorker:
                                     from src.engine.redeem_executor import get_redeem_executor
                                     redeemer = get_redeem_executor(self.db, self.worker_id)
                                     await redeemer.auto_redeem_clob_portfolio()
+                                    await redeemer.auto_merge_clob_portfolio()
                                 except Exception as e_ar:
-                                    self.db.log("WARNING", f"[AutoRedeem] Error en auto_redeem_clob_portfolio: {e_ar}", self.worker_id)
+                                    self.db.log("WARNING", f"[AutoRedeem/Merge] Error en auto_redeem/merge_clob_portfolio: {e_ar}", self.worker_id)
 
                                 # Sincronización periódica automática del balance USDC on-chain en Base
                                 try:
@@ -812,6 +818,97 @@ class TradingWorker:
                     )
         except Exception as e:
             self.db.log("WARNING", f"Error cerrando posición de orden maker cancelada: {e}", self.worker_id)
+
+    async def _startup_reconcile(self):
+        """
+        Reconciliación al arranque (P0):
+        1. Cancela cualquier orden resting huérfana en Limitless de ejecuciones previas.
+        2. Compara posiciones abiertas en BD contra balances reales en CLOB (ground-truth).
+        """
+        api_key = os.getenv("LIMITLESS_API_KEY")
+        api_secret = os.getenv("LIMITLESS_API_SECRET")
+        private_key = os.getenv("LIMITLESS_PRIVATE_KEY")
+        if not api_key or not api_secret or not private_key:
+            return
+
+        try:
+            from limitless_sdk import Client as LimitlessClient, HMACCredentials
+            async with LimitlessClient(
+                "https://api.limitless.exchange",
+                hmac_credentials=HMACCredentials(token_id=api_key, secret=api_secret),
+            ) as client:
+                order_client = client.new_order_client(private_key)
+                clob_positions = await client.portfolio.get_clob_positions()
+
+                # 1. Reunir slugs candidatos para limpiar órdenes huérfanas
+                candidate_slugs = set()
+                if self.symbol and not self.symbol.isupper():
+                    candidate_slugs.add(self.symbol)
+
+                open_db_positions = self.db.get_open_positions(worker_id=self.worker_id) or []
+                for p in open_db_positions:
+                    sym = p.get("symbol", "")
+                    slug = sym.rsplit("_YES", 1)[0].rsplit("_NO", 1)[0]
+                    if slug and not slug.isupper():
+                        candidate_slugs.add(slug)
+
+                clob_balances = {}
+                if isinstance(clob_positions, list):
+                    for cp in clob_positions:
+                        if not isinstance(cp, dict):
+                            continue
+                        mkt = cp.get("market") or {}
+                        slug = mkt.get("slug", "")
+                        if not slug:
+                            continue
+                        if mkt.get("status") != "RESOLVED":
+                            candidate_slugs.add(slug)
+                        tb = cp.get("tokensBalance") or {}
+                        raw_y = float(tb.get("yes", 0) or 0)
+                        raw_n = float(tb.get("no", 0) or 0)
+                        clob_balances[(slug, "YES")] = raw_y / 1e6 if raw_y >= 1000 else raw_y
+                        clob_balances[(slug, "NO")] = raw_n / 1e6 if raw_n >= 1000 else raw_n
+
+                cancelled_slugs = 0
+                for slug in candidate_slugs:
+                    try:
+                        await order_client.cancel_all(slug)
+                        cancelled_slugs += 1
+                    except Exception:
+                        pass
+
+                # 2. Detectar discrepancias entre BD y CLOB
+                db_tracked = set()
+                for p in open_db_positions:
+                    sym = p.get("symbol", "")
+                    side = "YES" if sym.upper().endswith("_YES") else ("NO" if sym.upper().endswith("_NO") else "")
+                    slug = sym.rsplit("_YES", 1)[0].rsplit("_NO", 1)[0]
+                    if slug and side:
+                        db_tracked.add((slug, side))
+                        onchain_qty = clob_balances.get((slug, side), 0.0)
+                        if onchain_qty <= 0.0001:
+                            self.db.log(
+                                "WARNING",
+                                f"[StartupReconcile] Posición DB #{p.get('id')} ({sym}) tiene 0.00 tokens en CLOB.",
+                                self.worker_id,
+                            )
+
+                for (slug, side), qty in clob_balances.items():
+                    if qty > 0.01 and (slug, side) not in db_tracked:
+                        self.db.log(
+                            "CRITICAL",
+                            f"[StartupReconcile] ⚠️ Tokens huérfanos en CLOB sin registro en DB: {slug} {side}={qty:.4f}",
+                            self.worker_id,
+                        )
+
+                self.db.log(
+                    "INFO",
+                    f"[StartupReconcile] Completado: {cancelled_slugs} mercados limpiados de órdenes huérfanas, "
+                    f"{len(open_db_positions)} posiciones DB verificadas.",
+                    self.worker_id,
+                )
+        except Exception as e:
+            self.db.log("WARNING", f"[StartupReconcile] No se pudo completar reconciliación al arranque: {e}", self.worker_id)
 
     async def cancel_all_resting_orders(self, reason: str = "safety_halt"):
         """Cancela todas las órdenes maker resting de este worker ante un halt, drawdown o emergencia."""
@@ -2451,6 +2548,11 @@ class TradingWorker:
                         if is_gtc:
                             # Para GTC en Limitless SDK, 'size' es el número de contratos/shares.
                             # post_only=True rechaza la orden si cruzaria (asegura rol maker).
+                            # Dead-Man's Switch: TTL corto en la firma EIP-712 para que la orden expire sola si el bot cae.
+                            ttl_seconds = int(os.getenv("MAKER_ORDER_TTL_SECONDS", "120"))
+                            ttl_exp = int(time.time()) + ttl_seconds
+                            sig_exp = getattr(signal, "expiration_timestamp", None)
+                            order_exp = int(min(ttl_exp, sig_exp)) if sig_exp else ttl_exp
                             response = await order_client.create_order(
                                 token_id=str(token_id),
                                 side=LimitlessSide.BUY if signal.side == "BUY" else LimitlessSide.SELL,
@@ -2458,6 +2560,7 @@ class TradingWorker:
                                 market_slug=market_slug,
                                 price=float(price),
                                 size=num_contracts,
+                                expiration=order_exp,
                                 post_only=True,
                             )
                         else:

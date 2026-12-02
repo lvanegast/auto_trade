@@ -26,6 +26,18 @@ class RedeemResult:
     error: Optional[str] = None
 
 
+@dataclass
+class MergeResult:
+    """Resultado de un merge CTF (YES + NO -> USDC)."""
+    success: bool
+    market_slug: str
+    condition_id: str
+    shares_merged: float
+    usdc_received: float
+    tx_hash: Optional[str] = None
+    error: Optional[str] = None
+
+
 # ABI para NegRisk Adapter: redeemPositions(bytes32, uint256[])
 # Source: Basescan tx 0x372c1ddb... MethodID: 0xdbeccb23
 NEGRISK_REDEEM_ABI = [
@@ -51,6 +63,37 @@ CTF_REDEEM_ABI = [
             {"name": "indexSets", "type": "uint256[]"},
         ],
         "name": "redeemPositions",
+        "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function",
+    },
+]
+
+# ABI para Standard CTF: mergePositions(address, bytes32, bytes32, uint256[], uint256)
+CTF_MERGE_ABI = [
+    {
+        "inputs": [
+            {"name": "collateralToken", "type": "address"},
+            {"name": "parentCollectionId", "type": "bytes32"},
+            {"name": "conditionId", "type": "bytes32"},
+            {"name": "partition", "type": "uint256[]"},
+            {"name": "amount", "type": "uint256"},
+        ],
+        "name": "mergePositions",
+        "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function",
+    },
+]
+
+# ABI para NegRisk Adapter: mergePositions(bytes32, uint256)
+NEGRISK_MERGE_ABI = [
+    {
+        "inputs": [
+            {"name": "_conditionId", "type": "bytes32"},
+            {"name": "_amount", "type": "uint256"},
+        ],
+        "name": "mergePositions",
         "outputs": [],
         "stateMutability": "nonpayable",
         "type": "function",
@@ -505,6 +548,260 @@ class RedeemExecutor:
             self.db.log("WARNING", f"[AutoRedeem] Error escaneando clob_positions: {e}", self.worker_id)
 
         return results
+
+    async def merge_positions(
+        self,
+        condition_id: str,
+        shares: float,
+        market_slug: str = "",
+        is_negrisk: bool = False,
+    ) -> MergeResult:
+        """
+        Ejecuta mergePositions() on-chain en el contrato CTF (Base Mainnet).
+
+        Quema `shares` tokens YES + `shares` tokens NO del mismo `condition_id`
+        y devuelve `shares` USDC líquidos de inmediato sin esperar al settlement.
+        """
+        if shares <= 0 or not condition_id:
+            return MergeResult(
+                success=False,
+                market_slug=market_slug,
+                condition_id=condition_id,
+                shares_merged=0.0,
+                usdc_received=0.0,
+                error=f"Invalid merge parameters: condition_id={condition_id}, shares={shares}",
+            )
+
+        try:
+            from web3 import Web3
+            from eth_account import Account
+        except ImportError:
+            return MergeResult(
+                success=False,
+                market_slug=market_slug,
+                condition_id=condition_id,
+                shares_merged=0.0,
+                usdc_received=0.0,
+                error="web3 not installed. Run: pip install web3",
+            )
+
+        private_key = os.getenv("LIMITLESS_PRIVATE_KEY")
+        rpc_url = os.getenv("BASE_RPC_URL", "https://mainnet.base.org")
+        if not private_key:
+            return MergeResult(
+                success=False,
+                market_slug=market_slug,
+                condition_id=condition_id,
+                shares_merged=0.0,
+                usdc_received=0.0,
+                error="LIMITLESS_PRIVATE_KEY not set",
+            )
+
+        try:
+            w3 = Web3(Web3.HTTPProvider(rpc_url))
+            if not w3.is_connected():
+                return MergeResult(
+                    success=False,
+                    market_slug=market_slug,
+                    condition_id=condition_id,
+                    shares_merged=0.0,
+                    usdc_received=0.0,
+                    error=f"Cannot connect to Base RPC: {rpc_url}",
+                )
+
+            account = Account.from_key(private_key)
+            wallet_address = account.address
+            amount_raw = int(shares * 1e6)
+            cond_bytes = bytes.fromhex(condition_id[2:] if condition_id.startswith("0x") else condition_id)
+
+            if is_negrisk:
+                contract_address = self.NEGRISK_ADAPTER
+                abi = NEGRISK_MERGE_ABI
+                call_data = (cond_bytes, amount_raw)
+            else:
+                contract_address = self.CTF_ADDRESS
+                abi = CTF_MERGE_ABI
+                collateral_token = os.getenv("USDC_ADDRESS", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")
+                parent_collection_id = b"\x00" * 32
+                partition = [1, 2]
+                call_data = (
+                    Web3.to_checksum_address(collateral_token),
+                    parent_collection_id,
+                    cond_bytes,
+                    partition,
+                    amount_raw,
+                )
+
+            contract = w3.eth.contract(
+                address=Web3.to_checksum_address(contract_address),
+                abi=abi,
+            )
+
+            # PASO 1: Simular con eth_call antes de gastar gas
+            try:
+                contract.functions.mergePositions(*call_data).call({"from": wallet_address})
+            except Exception as sim_error:
+                return MergeResult(
+                    success=False,
+                    market_slug=market_slug,
+                    condition_id=condition_id,
+                    shares_merged=0.0,
+                    usdc_received=0.0,
+                    error=f"eth_call simulation failed: {sim_error}",
+                )
+
+            # PASO 2: Estimar gas + 20% buffer
+            try:
+                gas_estimate = contract.functions.mergePositions(*call_data).estimate_gas({"from": wallet_address})
+                gas_limit = int(gas_estimate * 1.2)
+            except Exception:
+                gas_limit = 220000
+
+            # PASO 3: Firmar y enviar transacción
+            tx = contract.functions.mergePositions(*call_data).build_transaction({
+                "from": wallet_address,
+                "gas": gas_limit,
+                "gasPrice": w3.eth.gas_price,
+                "nonce": w3.eth.get_transaction_count(wallet_address),
+                "chainId": 8453,
+            })
+            signed_tx = w3.eth.account.sign_transaction(tx, private_key)
+            tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
+            tx_hash_hex = tx_hash.hex()
+
+            receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+            if receipt["status"] == 1:
+                self.db.log(
+                    "INFO",
+                    f"[MergeCTF] ✅ Merge exitoso en {market_slug or condition_id[:10]}: "
+                    f"{shares:.4f} YES+NO → {shares:.4f} USDC | tx={tx_hash_hex}",
+                    self.worker_id,
+                )
+                return MergeResult(
+                    success=True,
+                    market_slug=market_slug,
+                    condition_id=condition_id,
+                    shares_merged=shares,
+                    usdc_received=shares,
+                    tx_hash=tx_hash_hex,
+                )
+
+            return MergeResult(
+                success=False,
+                market_slug=market_slug,
+                condition_id=condition_id,
+                shares_merged=0.0,
+                usdc_received=0.0,
+                tx_hash=tx_hash_hex,
+                error=f"Transaction reverted: status={receipt['status']}",
+            )
+        except Exception as e:
+            return MergeResult(
+                success=False,
+                market_slug=market_slug,
+                condition_id=condition_id,
+                shares_merged=0.0,
+                usdc_received=0.0,
+                error=f"On-chain merge error: {e}",
+            )
+
+    async def auto_merge_clob_portfolio(self) -> List[MergeResult]:
+        """
+        Escanea posiciones CLOB activas (no resueltas) en Limitless.
+        Si existen pares completos (YES > 0 y NO > 0) en el mismo mercado,
+        ejecuta mergePositions() para reciclar el capital a USDC inmediatamente.
+        """
+        results: List[MergeResult] = []
+        if os.getenv("MERGE_CTF_ENABLED", "true").lower() != "true":
+            return results
+
+        api_key = os.getenv("LIMITLESS_API_KEY")
+        api_secret = os.getenv("LIMITLESS_API_SECRET")
+        private_key = os.getenv("LIMITLESS_PRIVATE_KEY")
+        if not api_key or not api_secret or not private_key:
+            return results
+
+        min_merge_shares = float(os.getenv("MIN_MERGE_SHARES", "0.5"))
+
+        try:
+            from limitless_sdk import Client as LimitlessClient, HMACCredentials
+            async with LimitlessClient(
+                "https://api.limitless.exchange",
+                hmac_credentials=HMACCredentials(token_id=api_key, secret=api_secret),
+            ) as client:
+                clob_data = await client.portfolio.get_clob_positions()
+                if not isinstance(clob_data, list):
+                    return results
+
+                for item in clob_data:
+                    if not isinstance(item, dict):
+                        continue
+                    market = item.get("market") or {}
+                    if market.get("status") == "RESOLVED":
+                        continue
+
+                    market_slug = market.get("slug", "")
+                    condition_id = market.get("conditionId") or market.get("condition_id")
+                    if not condition_id:
+                        continue
+
+                    tokens_bal = item.get("tokensBalance") or {}
+                    raw_yes = float(tokens_bal.get("yes", 0) or 0)
+                    raw_no = float(tokens_bal.get("no", 0) or 0)
+                    yes_shares = raw_yes / 1e6 if raw_yes >= 1000 else raw_yes
+                    no_shares = raw_no / 1e6 if raw_no >= 1000 else raw_no
+
+                    paired_shares = min(yes_shares, no_shares)
+                    if paired_shares < min_merge_shares:
+                        continue
+
+                    is_negrisk = market.get("marketType") == "group" or market.get("market_type") == "group"
+                    self.db.log(
+                        "INFO",
+                        f"[MergeCTF] Detectado par completo en {market_slug}: YES={yes_shares:.4f}, NO={no_shares:.4f}. "
+                        f"Ejecutando merge de {paired_shares:.4f} shares...",
+                        self.worker_id,
+                    )
+
+                    res = await self.merge_positions(
+                        condition_id=condition_id,
+                        shares=paired_shares,
+                        market_slug=market_slug,
+                        is_negrisk=is_negrisk,
+                    )
+                    results.append(res)
+
+                    if res.success:
+                        self._close_merged_positions_in_db(market_slug)
+                    else:
+                        self.db.log(
+                            "WARNING",
+                            f"[MergeCTF] No se pudo hacer merge en {market_slug}: {res.error}",
+                            self.worker_id,
+                        )
+        except Exception as e:
+            self.db.log("WARNING", f"[MergeCTF] Error escaneando clob_positions: {e}", self.worker_id)
+
+        return results
+
+    def _close_merged_positions_in_db(self, market_slug: str) -> None:
+        """Cierra en BD local las patas YES/NO emparejadas tras un merge exitoso ($0.50 + $0.50 = $1.00)."""
+        if not market_slug or not hasattr(self.db, "get_open_positions"):
+            return
+        try:
+            positions = self.db.get_open_positions(worker_id=self.worker_id) or []
+            yes_pos = [p for p in positions if market_slug in p.get("symbol", "") and p.get("symbol", "").upper().endswith("_YES")]
+            no_pos = [p for p in positions if market_slug in p.get("symbol", "") and p.get("symbol", "").upper().endswith("_NO")]
+            if yes_pos and no_pos:
+                for p in yes_pos + no_pos:
+                    self.db.close_position(
+                        p["id"],
+                        0.5,
+                        exit_reason="CTF Merge (YES+NO -> $1.00 USDC)",
+                        worker_id=self.worker_id,
+                    )
+        except Exception as e:
+            self.db.log("WARNING", f"[MergeCTF] Error cerrando posiciones en BD para {market_slug}: {e}", self.worker_id)
 
 
 # Singleton
