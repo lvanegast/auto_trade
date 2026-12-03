@@ -117,9 +117,55 @@ class MakerTwoLegStrategy(BaseStrategy):
         }
 
     def get_net_inventory(self, slug: str) -> float:
-        """Retorna el inventario neto q = YES - NO para el slug."""
+        """Retorna el inventario neto q = YES - NO desde BD en vivo (o cache local)."""
+        if self.db and hasattr(self.db, "get_open_positions"):
+            try:
+                open_pos = self.db.get_open_positions(worker_id=self.worker_id) or []
+                yes_qty = 0.0
+                no_qty = 0.0
+                for p in open_pos:
+                    sym = (p.get("symbol") or "").upper()
+                    if slug.upper() not in sym:
+                        continue
+                    qty = float(p.get("amount", 0.0) or 0.0)
+                    if sym.endswith("_YES"):
+                        yes_qty += qty
+                    elif sym.endswith("_NO"):
+                        no_qty += qty
+                if yes_qty > 0 or no_qty > 0:
+                    return yes_qty - no_qty
+            except Exception:
+                pass
         pos = self._inventory.get(slug, {"yes": 0.0, "no": 0.0})
         return pos.get("yes", 0.0) - pos.get("no", 0.0)
+
+    def _compute_dynamic_leg_size_usd(self, net_edge: float, yes_depth: float, no_depth: float) -> float:
+        """Dimensiona el tamaño por pata según edge neto, liquidez del book y equity del worker."""
+        min_sz = self.leg_size_min_usd
+        max_sz = self.leg_size_max_usd
+
+        # 1. Escalar por calidad de edge respecto al mínimo viable [0.75x .. 1.5x]
+        edge_ratio = (net_edge / self.min_edge_pct) if self.min_edge_pct > 0 else 1.0
+        edge_mult = max(0.75, min(1.5, edge_ratio))
+        sized = self.position_size_usd * edge_mult
+
+        # 2. Limitar a porcentaje de profundidad real en el lado más delgado
+        max_book_pct = float(os.getenv("MAKER_MAX_BOOK_PCT", "0.25"))
+        min_depth = min(yes_depth, no_depth)
+        if min_depth > 0:
+            sized = min(sized, min_depth * max_book_pct)
+
+        # 3. Limitar a fracción de equity del worker (Fractional Kelly / risk cap)
+        if self.db and hasattr(self.db, "get_total_equity_usd"):
+            try:
+                equity = float(self.db.get_total_equity_usd(worker_id=self.worker_id) or 0.0)
+                if equity > 0:
+                    max_eq_pct = float(os.getenv("MAKER_MAX_EQUITY_PCT_PER_LEG", "0.10"))
+                    sized = min(sized, equity * max_eq_pct)
+            except Exception:
+                pass
+
+        return round(max(min_sz, min(sized, max_sz)), 4)
 
     def update_inventory(self, slug: str, leg: str, qty: float):
         """Actualiza el inventario local tras confirmacion de fill."""
@@ -456,10 +502,10 @@ class MakerTwoLegStrategy(BaseStrategy):
         self.total_pairs_sent += 1
         self._last_signal_time[slug] = now
 
-        # Presupuesto FIJO por leg (min 1, max 3 USD), estilo Binance .fun:
-        leg_size_usd = self.position_size_usd
-        usd_leg_yes = round(leg_size_usd, 4)
-        usd_leg_no = round(leg_size_usd, 4)
+        # Dimensionamiento dinámico por edge, profundidad de libro y equity del worker
+        leg_size_usd = self._compute_dynamic_leg_size_usd(net_edge, yes_depth, no_depth)
+        usd_leg_yes = leg_size_usd
+        usd_leg_no = leg_size_usd
 
         if self.sequential_mode:
             # MODO SECUENCIAL MAKER-TAKER (Legacy fallback):
