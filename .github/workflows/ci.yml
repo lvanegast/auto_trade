@@ -31,6 +31,7 @@ jobs:
           uv run python backend/tests/test_p0_merge_and_reconcile.py
           uv run python backend/tests/test_p1_ws_and_pool.py
           uv run python backend/tests/test_p2_sizing_and_inventory.py
+          uv run python backend/tests/test_p3_observability.py
           uv run python backend/tests/test_circuit_breaker.py
           uv run python backend/tests/test_maker_taker_coordinator.py
           uv run python backend/tests/test_friction_guard.py

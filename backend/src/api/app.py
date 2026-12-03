@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 import asyncio
 import os
 import datetime
@@ -130,6 +130,41 @@ async def get_workers():
             }
         )
     return res
+
+
+@app.get("/api/health/detailed")
+async def get_health_detailed():
+    """Healthcheck detallado con estado de DB, Circuit Breaker y edad de sync por worker."""
+    from src.engine.observability import collect_health_snapshot
+    from src.engine.circuit_breaker import circuit_breaker
+    from src.engine.maker_taker_coordinator import maker_taker_coordinator
+
+    snapshot = collect_health_snapshot(
+        engine=engine,
+        db=db,
+        security_guard=security_guard,
+        circuit_breaker=circuit_breaker,
+        coordinator=maker_taker_coordinator,
+    )
+    status_code = 200 if snapshot["status"] == "ok" else 503
+    return JSONResponse(content=snapshot, status_code=status_code)
+
+
+@app.get("/api/metrics", response_class=PlainTextResponse)
+async def get_prometheus_metrics():
+    """Endpoint Prometheus (/api/metrics) para scraping de observabilidad."""
+    from src.engine.observability import collect_health_snapshot, format_prometheus_metrics
+    from src.engine.circuit_breaker import circuit_breaker
+    from src.engine.maker_taker_coordinator import maker_taker_coordinator
+
+    snapshot = collect_health_snapshot(
+        engine=engine,
+        db=db,
+        security_guard=security_guard,
+        circuit_breaker=circuit_breaker,
+        coordinator=maker_taker_coordinator,
+    )
+    return PlainTextResponse(content=format_prometheus_metrics(snapshot), media_type="text/plain; version=0.0.4")
 
 
 @app.get("/api/sports")
