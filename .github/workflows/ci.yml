@@ -1,0 +1,37 @@
+name: CI Safety & Unit Tests
+
+on:
+  push:
+    branches: [main, feat/executable-arbitrage-engine]
+  pull_request:
+    branches: [main, feat/executable-arbitrage-engine]
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.10
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Run core safety & execution tests
+        env:
+          PYTHONPATH: backend
+        run: |
+          uv run python backend/tests/test_audit_fixes_comprehensive.py
+          uv run python backend/tests/test_p0_merge_and_reconcile.py
+          uv run python backend/tests/test_p1_ws_and_pool.py
+          uv run python backend/tests/test_circuit_breaker.py
+          uv run python backend/tests/test_maker_taker_coordinator.py
+          uv run python backend/tests/test_friction_guard.py
+          uv run python backend/tests/test_soccer_combinatorial_lp.py
+          uv run python backend/tests/test_sports_semantic_matcher.py

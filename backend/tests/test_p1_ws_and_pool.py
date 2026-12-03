@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from src.database.connection import DatabaseManager
 from src.engine.maker_taker_coordinator import maker_taker_coordinator, RestingMakerOrder
+from src.engine.redeem_executor import OnChainNonceManager
 
 
 class TestThreadedPool(unittest.TestCase):
@@ -91,6 +92,24 @@ class TestMakerWSOrderEvent(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(worker._maker_fill_wakeup.is_set())
         finally:
             maker_taker_coordinator.unregister_order("ord_match_1")
+
+
+class TestOnChainNonceManager(unittest.TestCase):
+    def test_monotonic_nonce_and_rollback(self):
+        mgr = OnChainNonceManager()
+        w3 = MagicMock()
+        w3.eth.get_transaction_count.return_value = 42
+        addr = "0x247868fF939D5E9791364cDD4C2Ee11f1Dc5c6Bd"
+
+        n1 = mgr.next_nonce(w3, addr)
+        n2 = mgr.next_nonce(w3, addr)
+        self.assertEqual(n1, 42)
+        self.assertEqual(n2, 43)
+
+        # Rollback de n2 si falló el envío
+        mgr.rollback(addr, n2)
+        n2_retry = mgr.next_nonce(w3, addr)
+        self.assertEqual(n2_retry, 43)
 
 
 if __name__ == "__main__":

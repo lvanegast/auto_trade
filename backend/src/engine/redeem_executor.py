@@ -8,9 +8,39 @@ Dos modos:
 Ambos requieren eth_call simulación antes de enviar transacción real.
 """
 
+import asyncio
 import os
-from typing import Optional, List
+from typing import Optional, List, Dict
 from dataclasses import dataclass
+
+
+class OnChainNonceManager:
+    """Serializa la asignación de nonces on-chain por wallet para evitar colisiones entre redeem y merge."""
+
+    def __init__(self):
+        self._locks: Dict[str, asyncio.Lock] = {}
+        self._next_nonce: Dict[str, int] = {}
+
+    def lock_for(self, wallet_address: str) -> asyncio.Lock:
+        addr = wallet_address.lower()
+        if addr not in self._locks:
+            self._locks[addr] = asyncio.Lock()
+        return self._locks[addr]
+
+    def next_nonce(self, w3, wallet_address: str) -> int:
+        addr = wallet_address.lower()
+        pending = w3.eth.get_transaction_count(wallet_address, "pending")
+        nonce = max(pending, self._next_nonce.get(addr, 0))
+        self._next_nonce[addr] = nonce + 1
+        return nonce
+
+    def rollback(self, wallet_address: str, failed_nonce: int) -> None:
+        addr = wallet_address.lower()
+        if self._next_nonce.get(addr) == failed_nonce + 1:
+            self._next_nonce[addr] = failed_nonce
+
+
+_nonce_manager = OnChainNonceManager()
 
 
 @dataclass
@@ -304,21 +334,24 @@ class RedeemExecutor:
                     self.worker_id,
                 )
             
-            # PASO 3: Construir, firmar y enviar transacción
-            gas_price = w3.eth.gas_price
-            nonce = w3.eth.get_transaction_count(wallet_address)
-            
-            tx = contract.functions.redeemPositions(*call_data).build_transaction({
-                "from": wallet_address,
-                "gas": gas_limit,
-                "gasPrice": gas_price,
-                "nonce": nonce,
-                "chainId": 8453,  # Base mainnet
-            })
-            
-            signed_tx = w3.eth.account.sign_transaction(tx, private_key)
-            tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
-            tx_hash_hex = tx_hash.hex()
+            # PASO 3: Construir, firmar y enviar transacción (serializado por NonceManager)
+            async with _nonce_manager.lock_for(wallet_address):
+                gas_price = w3.eth.gas_price
+                nonce = _nonce_manager.next_nonce(w3, wallet_address)
+                try:
+                    tx = contract.functions.redeemPositions(*call_data).build_transaction({
+                        "from": wallet_address,
+                        "gas": gas_limit,
+                        "gasPrice": gas_price,
+                        "nonce": nonce,
+                        "chainId": 8453,  # Base mainnet
+                    })
+                    signed_tx = w3.eth.account.sign_transaction(tx, private_key)
+                    tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
+                    tx_hash_hex = tx_hash.hex()
+                except Exception:
+                    _nonce_manager.rollback(wallet_address, nonce)
+                    raise
             
             self.db.log(
                 "INFO",
@@ -657,17 +690,23 @@ class RedeemExecutor:
             except Exception:
                 gas_limit = 220000
 
-            # PASO 3: Firmar y enviar transacción
-            tx = contract.functions.mergePositions(*call_data).build_transaction({
-                "from": wallet_address,
-                "gas": gas_limit,
-                "gasPrice": w3.eth.gas_price,
-                "nonce": w3.eth.get_transaction_count(wallet_address),
-                "chainId": 8453,
-            })
-            signed_tx = w3.eth.account.sign_transaction(tx, private_key)
-            tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
-            tx_hash_hex = tx_hash.hex()
+            # PASO 3: Firmar y enviar transacción (serializado por NonceManager)
+            async with _nonce_manager.lock_for(wallet_address):
+                nonce = _nonce_manager.next_nonce(w3, wallet_address)
+                try:
+                    tx = contract.functions.mergePositions(*call_data).build_transaction({
+                        "from": wallet_address,
+                        "gas": gas_limit,
+                        "gasPrice": w3.eth.gas_price,
+                        "nonce": nonce,
+                        "chainId": 8453,
+                    })
+                    signed_tx = w3.eth.account.sign_transaction(tx, private_key)
+                    tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
+                    tx_hash_hex = tx_hash.hex()
+                except Exception:
+                    _nonce_manager.rollback(wallet_address, nonce)
+                    raise
 
             receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
             if receipt["status"] == 1:
