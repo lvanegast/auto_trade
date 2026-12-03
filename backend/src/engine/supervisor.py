@@ -406,7 +406,9 @@ class TradingWorker:
             self.db.log("ERROR", f"Failed to create feeder task: {e}", self.worker_id)
         self.sync_task = asyncio.create_task(self._periodic_sync())
         if self.feeder_type == "maker_two_leg":
+            self._maker_fill_wakeup = asyncio.Event()
             self.maker_fast_sync_task = asyncio.create_task(self._maker_fast_sync())
+            self.maker_ws_listener_task = asyncio.create_task(self._maker_ws_fill_listener())
 
         # Notificar a clientes WebSocket del cambio de estado
         await ws_server.broadcast(
@@ -456,6 +458,9 @@ class TradingWorker:
         if hasattr(self, "maker_fast_sync_task") and self.maker_fast_sync_task:
             self.maker_fast_sync_task.cancel()
             self.maker_fast_sync_task = None
+        if hasattr(self, "maker_ws_listener_task") and self.maker_ws_listener_task:
+            self.maker_ws_listener_task.cancel()
+            self.maker_ws_listener_task = None
 
         self.feeder_task = None
         self.engine_task = None
@@ -522,23 +527,105 @@ class TradingWorker:
         }
 
     async def _maker_fast_sync(self):
-        """Loop dedicado de alta velocidad (500ms) para monitoreo activo, hedge inmediato y scratch unwind de órdenes Maker."""
+        """Loop híbrido WS + polling (500ms fallback) para hedge inmediato y scratch unwind de órdenes Maker."""
         from src.engine.maker_taker_coordinator import maker_taker_coordinator
+        wakeup = getattr(self, "_maker_fill_wakeup", None)
         while self.is_running:
             try:
                 active_orders = maker_taker_coordinator.get_active_orders(self.worker_id)
                 if not active_orders:
+                    if wakeup:
+                        wakeup.clear()
                     await asyncio.sleep(1.0)
                     continue
 
-                # Hay órdenes activas descansando en el libro: sincronización de alta frecuencia
+                # Hay órdenes activas descansando en el libro: sincronización inmediata
+                if wakeup:
+                    wakeup.clear()
                 await self._sync_maker_resting_orders()
-                await asyncio.sleep(0.5)
+                if wakeup:
+                    try:
+                        await asyncio.wait_for(wakeup.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.5)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.debug(f"[MakerFastSync] {e}")
                 await asyncio.sleep(1.0)
+
+    def _handle_ws_order_event(self, event: dict) -> None:
+        """Despierta _maker_fast_sync inmediatamente cuando un orderEvent WS afecta nuestras órdenes."""
+        if not isinstance(event, dict):
+            return
+        from src.engine.maker_taker_coordinator import maker_taker_coordinator
+        active = maker_taker_coordinator.get_active_orders(self.worker_id)
+        if not active:
+            return
+
+        active_ids = {str(o.order_id) for o in active}
+        ev_order_id = str(event.get("orderId", "") or "")
+        matched_ids = set()
+        if ev_order_id in active_ids:
+            matched_ids.add(ev_order_id)
+        for m in event.get("makerMatches") or []:
+            if isinstance(m, dict):
+                mid = str(m.get("orderId", "") or m.get("makerOrderId", "") or "")
+                if mid in active_ids:
+                    matched_ids.add(mid)
+
+        if not matched_ids:
+            return
+
+        source = event.get("source", "")
+        ev_type = event.get("type", "")
+        should_wake = (
+            (source == "SETTLEMENT" and ev_type in ("MINED", "FAILED"))
+            or (source == "OME" and ev_type in ("UPDATE", "CANCELLATION"))
+            or bool(event.get("makerMatches"))
+        )
+        if should_wake:
+            wakeup = getattr(self, "_maker_fill_wakeup", None)
+            if wakeup:
+                wakeup.set()
+
+    async def _maker_ws_fill_listener(self):
+        """User WebSocket Channel (subscribe_order_events) para detectar fills en <50ms."""
+        api_key = os.getenv("LIMITLESS_API_KEY")
+        api_secret = os.getenv("LIMITLESS_API_SECRET")
+        if not api_key or not api_secret:
+            return
+
+        while self.is_running:
+            ws_client = None
+            try:
+                from limitless_sdk.websocket import WebSocketClient, WebSocketConfig
+                from limitless_sdk.types.api_tokens import HMACCredentials
+
+                ws_client = WebSocketClient(
+                    WebSocketConfig(auto_reconnect=True),
+                    hmac_credentials=HMACCredentials(token_id=api_key, secret=api_secret),
+                )
+                ws_client.on("orderEvent", self._handle_ws_order_event)
+                await ws_client.connect()
+                await ws_client.subscribe("subscribe_order_events")
+                self.db.log("INFO", "[MakerWS] User WebSocket Channel (subscribe_order_events) conectado.", self.worker_id)
+
+                while self.is_running and ws_client.is_connected():
+                    await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                self.db.log("WARNING", f"[MakerWS] Reconectando User WebSocket ({e})...", self.worker_id)
+                await asyncio.sleep(3.0)
+            finally:
+                if ws_client:
+                    try:
+                        await ws_client.disconnect()
+                    except Exception:
+                        pass
 
     async def _periodic_sync(self):
         print(f"[Worker {self.worker_id}] Tarea de sincronización periódica iniciada.")

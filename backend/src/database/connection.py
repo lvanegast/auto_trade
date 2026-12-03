@@ -2,7 +2,7 @@ from typing import Any, Optional, Dict, List, Union
 import os
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from psycopg2.pool import SimpleConnectionPool
+from psycopg2.pool import ThreadedConnectionPool
 from dotenv import load_dotenv
 
 # Load .env from project root (parent of backend/)
@@ -90,16 +90,18 @@ class DatabaseManager:
 
     def _init_pool(self):
         try:
-            self._pool = SimpleConnectionPool(
-                minconn=2,
-                maxconn=10,
+            minconn = int(os.getenv("DB_POOL_MIN", "2"))
+            maxconn = int(os.getenv("DB_POOL_MAX", "20"))
+            self._pool = ThreadedConnectionPool(
+                minconn=minconn,
+                maxconn=maxconn,
                 host=self.host,
                 port=self.port,
                 dbname=self.dbname,
                 user=self.user,
                 password=self.password,
             )
-            print("[DB] Pool de conexiones PostgreSQL inicializado.")
+            print(f"[DB] ThreadedConnectionPool PostgreSQL inicializado (min={minconn}, max={maxconn}).")
         except Exception as e:
             print(f"[DB] PostgreSQL no disponible ({e}). Activando fallback local SQLite...")
             self._pool = None
@@ -134,7 +136,8 @@ class DatabaseManager:
         if self.use_sqlite:
             return
         if self._pool and conn:
-            self._pool.putconn(conn)
+            is_closed = bool(getattr(conn, "closed", 0))
+            self._pool.putconn(conn, close=is_closed)
 
     def init_db(self):
         queries = [
