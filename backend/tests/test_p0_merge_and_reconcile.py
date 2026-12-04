@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.engine.redeem_executor import RedeemExecutor
+from src.engine.redeem_executor import RedeemExecutor, check_gas_profitability
 
 
 class TestCTFMerge(unittest.IsolatedAsyncioTestCase):
@@ -102,6 +102,22 @@ class TestStartupReconcile(unittest.IsolatedAsyncioTestCase):
         self.assertIn("WARNING", levels)
         self.assertIn("CRITICAL", levels)
         self.assertIn("INFO", levels)
+
+
+class TestGasSpikeGuard(unittest.TestCase):
+    def test_allows_normal_base_gas_and_blocks_spikes(self):
+        # Normal Base gas: 0.02 gwei (~$0.015 for 220k gas) on $1.00 USDC -> OK
+        self.assertIsNone(check_gas_profitability(int(0.02e9), 220_000, expected_usdc=1.0))
+
+        # Gas spike: 8.0 gwei > max 5.0 gwei -> blocked
+        err_spike = check_gas_profitability(int(8.0e9), 220_000, expected_usdc=100.0)
+        self.assertIsNotNone(err_spike)
+        self.assertIn("Gas spike guard", err_spike)
+
+        # Profitability guard: 1.0 gwei * 220k gas * $3500 = $0.77 > 10% of $0.50 -> blocked
+        err_profit = check_gas_profitability(int(1.0e9), 220_000, expected_usdc=0.50)
+        self.assertIsNotNone(err_profit)
+        self.assertIn("Gas profitability guard", err_profit)
 
 
 if __name__ == "__main__":

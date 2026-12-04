@@ -43,6 +43,33 @@ class OnChainNonceManager:
 _nonce_manager = OnChainNonceManager()
 
 
+def check_gas_profitability(
+    gas_price_wei: int,
+    gas_limit: int,
+    expected_usdc: float,
+    eth_price_usd: float = 3500.0,
+) -> Optional[str]:
+    """
+    Verifica que el costo de gas en Base no supere el umbral seguro ni exista un pico de congestión.
+    Retorna None si es seguro ejecutar, o un string con el motivo de rechazo.
+    """
+    max_gwei = float(os.getenv("MAX_ONCHAIN_GAS_GWEI", "5.0"))
+    max_gas_pct = float(os.getenv("MAX_ONCHAIN_GAS_PCT", "0.10"))
+
+    gas_gwei = gas_price_wei / 1e9
+    if gas_gwei > max_gwei:
+        return f"Gas spike guard: {gas_gwei:.4f} gwei > max {max_gwei:.2f} gwei"
+
+    gas_cost_eth = (gas_price_wei * gas_limit) / 1e18
+    gas_cost_usd = gas_cost_eth * eth_price_usd
+    if expected_usdc > 0 and gas_cost_usd > (expected_usdc * max_gas_pct):
+        return (
+            f"Gas profitability guard: gas ~${gas_cost_usd:.4f} > "
+            f"{max_gas_pct:.0%} de ${expected_usdc:.4f} USDC"
+        )
+    return None
+
+
 @dataclass
 class RedeemResult:
     """Resultado de un redeem."""
@@ -334,9 +361,23 @@ class RedeemExecutor:
                     self.worker_id,
                 )
             
-            # PASO 3: Construir, firmar y enviar transacción (serializado por NonceManager)
+            # PASO 3: Verificar Gas Spike Guard antes de firmar
+            gas_price = w3.eth.gas_price
+            gas_err = check_gas_profitability(gas_price, gas_limit, shares)
+            if gas_err:
+                self.db.log("WARNING", f"[RedeemExecutor] {gas_err}", self.worker_id)
+                return RedeemResult(
+                    success=False,
+                    market_slug="",
+                    condition_id=condition_id,
+                    winning_outcome=winning_outcome,
+                    shares_redeemed=0,
+                    usdc_received=0,
+                    error=gas_err,
+                )
+
+            # PASO 4: Construir, firmar y enviar transacción (serializado por NonceManager)
             async with _nonce_manager.lock_for(wallet_address):
-                gas_price = w3.eth.gas_price
                 nonce = _nonce_manager.next_nonce(w3, wallet_address)
                 try:
                     tx = contract.functions.redeemPositions(*call_data).build_transaction({
@@ -690,14 +731,28 @@ class RedeemExecutor:
             except Exception:
                 gas_limit = 220000
 
-            # PASO 3: Firmar y enviar transacción (serializado por NonceManager)
+            # PASO 3: Verificar Gas Spike Guard antes de firmar
+            gas_price = w3.eth.gas_price
+            gas_err = check_gas_profitability(gas_price, gas_limit, shares)
+            if gas_err:
+                self.db.log("WARNING", f"[MergeCTF] {gas_err}", self.worker_id)
+                return MergeResult(
+                    success=False,
+                    market_slug=market_slug,
+                    condition_id=condition_id,
+                    shares_merged=0.0,
+                    usdc_received=0.0,
+                    error=gas_err,
+                )
+
+            # PASO 4: Firmar y enviar transacción (serializado por NonceManager)
             async with _nonce_manager.lock_for(wallet_address):
                 nonce = _nonce_manager.next_nonce(w3, wallet_address)
                 try:
                     tx = contract.functions.mergePositions(*call_data).build_transaction({
                         "from": wallet_address,
                         "gas": gas_limit,
-                        "gasPrice": w3.eth.gas_price,
+                        "gasPrice": gas_price,
                         "nonce": nonce,
                         "chainId": 8453,
                     })
