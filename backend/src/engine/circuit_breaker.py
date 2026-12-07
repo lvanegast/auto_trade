@@ -15,14 +15,30 @@ logger = logging.getLogger(__name__)
 
 
 class CircuitBreaker:
-    def __init__(self, max_daily_loss_pct: float = 0.03):
+    def __init__(self, max_daily_loss_pct: float = 0.03, max_consecutive_errors: int = None):
         # Límite máximo de pérdida diaria (por defecto 3.0%)
         self.max_daily_loss_pct = float(os.getenv("MAX_DAILY_LOSS_PCT", str(max_daily_loss_pct)))
+        self.max_consecutive_errors = int(
+            max_consecutive_errors if max_consecutive_errors is not None else os.getenv("MAX_CONSECUTIVE_EXEC_ERRORS", "5")
+        )
+        self.consecutive_errors = 0
         self.is_tripped = False
         self.tripped_reason = ""
         self.tripped_timestamp = None
         self.starting_capital_day = 0.0
         self._day_anchor = None  # date (UTC) en que se fijó starting_capital_day
+
+    def _notify_telegram_trip(self, reason: str) -> None:
+        try:
+            from src.telegram_bot import telegram_bot
+            if getattr(telegram_bot, "enabled", False):
+                telegram_bot.send_alert(
+                    "CIRCUIT_BREAKER",
+                    f"🚨 <b>CIRCUIT BREAKER ACTIVADO</b>\n{reason}",
+                    force=True,
+                )
+        except Exception as e:
+            logger.warning(f"[CIRCUIT BREAKER] Error enviando alerta Telegram: {e}")
 
     def update_daily_baseline(self, current_total_equity: float) -> float:
         """
@@ -60,15 +76,40 @@ class CircuitBreaker:
             )
             self.tripped_timestamp = datetime.now().isoformat()
             logger.critical(f"[CIRCUIT BREAKER] 🚨 FUSIBLE DISPARADO! {self.tripped_reason}")
+            self._notify_telegram_trip(self.tripped_reason)
             return False, self.tripped_reason
 
         return True, f"Portafolio Seguro | PnL Diario: {pnl_pct:+.2%} (Límite: -{self.max_daily_loss_pct:.2%})"
+
+    def record_execution_success(self) -> None:
+        """Reinicia el contador de errores consecutivos tras una ejecución exitosa."""
+        self.consecutive_errors = 0
+
+    def record_execution_error(self, error_msg: str) -> bool:
+        """
+        Registra un fallo de ejecución (exchange/RPC/firma).
+        Si alcanza max_consecutive_errors, dispara el fusible global y notifica por Telegram.
+        Retorna True si el fusible se disparó.
+        """
+        self.consecutive_errors += 1
+        if not self.is_tripped and self.consecutive_errors >= self.max_consecutive_errors:
+            self.is_tripped = True
+            self.tripped_reason = (
+                f"{self.consecutive_errors} errores consecutivos de ejecución "
+                f"(último: {str(error_msg)[:120]}). Trading detenido."
+            )
+            self.tripped_timestamp = datetime.now().isoformat()
+            logger.critical(f"[CIRCUIT BREAKER] 🚨 ERROR-RATE TRIP! {self.tripped_reason}")
+            self._notify_telegram_trip(self.tripped_reason)
+            return True
+        return False
 
     def reset_circuit(self):
         """Restablece manualmente el fusible de seguridad."""
         self.is_tripped = False
         self.tripped_reason = ""
         self.tripped_timestamp = None
+        self.consecutive_errors = 0
         logger.info("[CIRCUIT BREAKER] 🟢 Fusible restablecido manualmente.")
 
 

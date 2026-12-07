@@ -32,3 +32,34 @@ def test_circuit_breaker_tripped_on_excessive_loss():
     # Verificación de que bloquea evaluaciones subsiguientes mientras siga activado
     is_safe_2, _ = cb.check_portfolio_safety(initial_capital=1000.0, current_total_equity=990.0)
     assert is_safe_2 is False
+
+
+def test_circuit_breaker_consecutive_errors_and_telegram():
+    """Valida el disparo por errores consecutivos y reseteo tras éxito."""
+    from unittest.mock import MagicMock, patch
+
+    cb = CircuitBreaker(max_daily_loss_pct=0.03, max_consecutive_errors=3)
+    cb.reset_circuit()
+
+    mock_tg = MagicMock()
+    mock_tg.enabled = True
+
+    with patch("src.telegram_bot.telegram_bot", mock_tg):
+        assert cb.record_execution_error("HTTP 502 Bad Gateway") is False
+        assert cb.record_execution_error("Timeout") is False
+        cb.record_execution_success()
+        assert cb.consecutive_errors == 0
+
+        assert cb.record_execution_error("RPC error 1") is False
+        assert cb.record_execution_error("RPC error 2") is False
+        assert cb.record_execution_error("RPC error 3") is True
+        assert cb.is_tripped is True
+        assert "3 errores consecutivos" in cb.tripped_reason
+        mock_tg.send_alert.assert_called_once()
+
+
+if __name__ == "__main__":
+    test_circuit_breaker_normal_operation()
+    test_circuit_breaker_tripped_on_excessive_loss()
+    test_circuit_breaker_consecutive_errors_and_telegram()
+    print("test_circuit_breaker: ALL 3 TESTS PASSED")

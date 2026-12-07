@@ -31,7 +31,7 @@ class TestObservabilityP3(unittest.TestCase):
         sec._daily_pnl = {"worker_6": 1.25}
 
         cb = MagicMock()
-        cb.tripped = False
+        cb.is_tripped = False
 
         coord = MagicMock()
         coord.get_active_orders.return_value = [MagicMock()]
@@ -62,6 +62,18 @@ class TestObservabilityP3(unittest.TestCase):
         snap = collect_health_snapshot(engine, db, MagicMock(), None, None)
         self.assertEqual(snap["status"], "degraded")
         self.assertEqual(snap["stale_workers"], ["worker_6"])
+
+    def test_circuit_breaker_is_tripped_marks_degraded(self):
+        engine = MagicMock()
+        engine.workers = {}
+        db = MagicMock()
+        db.get_total_equity_usd.return_value = 10.0
+        cb = MagicMock()
+        cb.is_tripped = True
+
+        snap = collect_health_snapshot(engine, db, MagicMock(), cb, None)
+        self.assertTrue(snap["circuit_breaker_tripped"])
+        self.assertEqual(snap["status"], "degraded")
 
 
 if __name__ == "__main__":

@@ -980,13 +980,25 @@ class TradingWorker:
                                 self.worker_id,
                             )
 
+                untracked_alerts = []
                 for (slug, side), qty in clob_balances.items():
                     if qty > 0.01 and (slug, side) not in db_tracked:
-                        self.db.log(
-                            "CRITICAL",
-                            f"[StartupReconcile] ⚠️ Tokens huérfanos en CLOB sin registro en DB: {slug} {side}={qty:.4f}",
-                            self.worker_id,
-                        )
+                        msg = f"[StartupReconcile] ⚠️ Tokens huérfanos en CLOB sin registro en DB: {slug} {side}={qty:.4f}"
+                        self.db.log("CRITICAL", msg, self.worker_id)
+                        untracked_alerts.append(f"• {slug} {side}={qty:.4f}")
+
+                if untracked_alerts:
+                    try:
+                        from src.telegram_bot import telegram_bot
+                        if getattr(telegram_bot, "enabled", False):
+                            telegram_bot.send_alert(
+                                "STARTUP_RECONCILE",
+                                f"🚨 <b>[StartupReconcile] Tokens huérfanos en CLOB ({self.worker_id})</b>\n"
+                                + "\n".join(untracked_alerts[:10]),
+                                force=True,
+                            )
+                    except Exception:
+                        pass
 
                 self.db.log(
                     "INFO",
@@ -2009,6 +2021,15 @@ class TradingWorker:
                     parsed_slug = parsed_slug[:-len(sfx)]
                     break
 
+            from src.engine.circuit_breaker import circuit_breaker
+            if circuit_breaker.is_tripped:
+                self.db.log(
+                    "WARNING",
+                    f"[CircuitBreaker] Orden RECHAZADA: {circuit_breaker.tripped_reason}",
+                    self.worker_id,
+                )
+                return
+
             can_trade, reason = security_guard.can_trade(
                 self.worker_id, is_hedge=is_hedge, market_slug=parsed_slug
             )
@@ -2885,11 +2906,19 @@ class TradingWorker:
                                 self.db.close_position(
                                     matched[0]["id"], price, signal.reason, worker_id=self.worker_id
                                 )
+                        from src.engine.circuit_breaker import circuit_breaker
+                        circuit_breaker.record_execution_success()
                         return str(order_id)
                 except Exception as e:
+                    err_str = str(e or repr(e))
+                    if "rejected:" not in err_str.lower():
+                        from src.engine.circuit_breaker import circuit_breaker
+                        if circuit_breaker.record_execution_error(err_str):
+                            self.is_running = False
+                            await self.cancel_all_resting_orders("consecutive_execution_errors")
                     self.db.log(
                         "ERROR",
-                        f"RECHAZADO: fallo en ejecución on-chain Limitless: {e or repr(e)}. No se crea posición simulada (Modo Estricto Real).",
+                        f"RECHAZADO: fallo en ejecución on-chain Limitless: {err_str}. No se crea posición simulada (Modo Estricto Real).",
                         self.worker_id,
                     )
                     # Si falla una pata y la estrategia tiene señales pendientes (como la pata 2 de un par),

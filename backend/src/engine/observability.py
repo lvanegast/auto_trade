@@ -16,7 +16,7 @@ def collect_health_snapshot(engine, db, security_guard, circuit_breaker=None, co
     except Exception:
         db_healthy = False
 
-    cb_tripped = bool(getattr(circuit_breaker, "tripped", False)) if circuit_breaker else False
+    cb_tripped = bool(getattr(circuit_breaker, "is_tripped", False)) if circuit_breaker else False
     workers_data: Dict[str, Dict[str, Any]] = {}
     stale_workers = []
 
